@@ -188,7 +188,7 @@ for attempt=1:c.maximum_attempts_per_job
             record.supply_outcome=case2_rlc_supply_outcome(record,s.parameters,c.supply,lambda);
             record.label_metrics=hwc_classify(record,c.supply,c.envelope);
         end
-        tmp=[tempname(fullfile(base,'results','raw')) '.mat'];
+        tmp=[tempname(fullfile(base,'runtime')) '.mat'];
         save(tmp,'record','-v7.3');movefile(tmp,path,'f');created=created+1;
         fprintf('[saved] %s; usable=%d; %s\n',path,record.usable,record.status);
     end
