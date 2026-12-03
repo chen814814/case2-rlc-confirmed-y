@@ -35,7 +35,7 @@ $ErrorActionPreference = 'Stop'
 $base = 'D:\HWC'
 New-Item -ItemType Directory -Force -Path $base | Out-Null
 $zip = Join-Path $base 'source.zip'
-Invoke-WebRequest -Uri 'https://github.com/chen814814/case2-rlc-confirmed-y/archive/refs/heads/main.zip' -OutFile $zip
+Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/chen814814/case2-rlc-confirmed-y/archive/refs/heads/main.zip' -OutFile $zip
 Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $base 'download') -Force
 $source = Join-Path $base 'download\case2-rlc-confirmed-y-main'
 if (-not (Test-Path -LiteralPath (Join-Path $source 'Run_HWC.ps1'))) { throw 'Download is incomplete; stop here.' }
