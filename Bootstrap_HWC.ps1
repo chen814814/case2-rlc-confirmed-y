@@ -6,7 +6,7 @@ if (-not (Test-Path -LiteralPath $archive)) {
     throw "Copy the private HWC_Case2_Required_Assets.zip to $Base before bootstrapping."
 }
 $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-if ($hash -ne 'b964f6b3d9065a803661acc27437fe9aa4b2adf69138b14b5c5beb7467a135a4') {
+if ($hash -ne '9e7a83ce8e3e72f9b439c89239040829d65b30273e19e0482a444e312c6c6a85') {
     throw "Assets checksum mismatch: $hash"
 }
 Expand-Archive -LiteralPath $archive -DestinationPath $code -Force
