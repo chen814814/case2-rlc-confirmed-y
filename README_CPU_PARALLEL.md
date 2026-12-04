@@ -77,6 +77,10 @@ also prevents a serial V2 run from starting during the batch.
 stopping the serial MATLAB process. It copies inputs to worker folders, starts
 two new MATLAB processes, and writes results only below `D:\HWC\parallel_campaign`.
 It does not edit any production MAT, outcome, label CSV, model, or checkpoint.
+The workers run the frozen simulator copied from `D:\HWC\v2\code`, and check
+MATLAB's resolved function path before starting. The GitHub diagnostic copy
+of that simulator may differ; it is not used for these runs. The updated
+serial-versus-parallel benchmark uses this same frozen simulator.
 The new MATLAB processes share the machine's CPU, memory, and licenses, so the
 existing run can become slower or a new process can fail to acquire a license.
 This is an isolated calculation pending validation, not yet a training sample.
