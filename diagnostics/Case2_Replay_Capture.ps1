@@ -123,6 +123,15 @@ for j=1:numel(p.Inport)
     catch err
         error('replay:SPSInputLogging','Cannot log SPS input port %d: %s',j,err.message);
     end
+    % A generated SPS subsystem may omit its signal from logsout. Tap the
+    % identical existing output line in this disposable model copy.
+    parent=get_param(get_param(source,'Parent'),'Parent');
+    sink=[parent '/ReplaySPSInput' num2str(j)];
+    add_block('simulink/Sinks/To Workspace',sink, ...
+        'VariableName',label,'SaveFormat','Timeseries', ...
+        'MaxDataPoints','inf','Decimation','1');
+    ports=get_param(sink,'PortHandles');
+    add_line(parent,source,ports.Inport(1),'autorouting','on');
     port_map(end+1)=struct('port',j,'source_block',get_param(source,'Parent'), ...
         'source_port',get_param(source,'PortNumber'),'signal_name',label); %#ok<AGROW>
     fprintf('SPS input %d: %s, source %s\n',j,label,get_param(source,'Parent'));
@@ -142,6 +151,24 @@ function case2_replay_save(so,rec,mdl,Ts)
 root=fileparts(mfilename('fullpath'));
 tag=sprintf('dt%d',round(Ts*1e6));
 states=unpack(so,'replay_xout'); signals=unpack(so,'replay_logsout');
+% Prefer a direct To Workspace tap if the generated SPS line was not
+% included in logsout. Both tap paths read the same source port.
+for k=1:2
+    label=sprintf('replay_sps_u_%d',k);
+    if any(strcmp({signals.name},label)), continue; end
+    try
+        value=series(so.get(label));
+        if ~isempty(value.time)
+            signals(end+1)=struct('name',label,'path', ...
+                [mdl '/powergui/EquivalentModel1'],'port',k, ...
+                'time',value.time,'data',value.data); %#ok<AGROW>
+            fprintf('To Workspace captured SPS input port %d, %d samples\n', ...
+                k,numel(value.time));
+        end
+    catch err
+        fprintf('SPS input port %d tap missing: %s\n',k,err.message);
+    end
+end
 idx=contains({states.path},[mdl '/powergui/EquivalentModel1/State-Space']);
 assert(nnz(idx)==1,'replay:SPSState','Missing or ambiguous SPS state vector.');
 sps_state=states(idx);
