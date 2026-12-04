@@ -5,6 +5,10 @@ downloadable. The user's archived Case2 model, APN dependencies, original
 24 labels and candidate pool are delivered separately as the private
 `HWC_Case2_Required_Assets.zip`. Once copied to the server, all code, model
 files, checkpoints, raw simulations, logs, and exports live below `D:\HWC`.
+`Run_HWC.ps1` also starts MATLAB with its working directory, session temp,
+preferences, Simulink cache, and code generation under `D:\HWC\runtime`.
+The MATLAB R2023b installation can remain on another drive. MATLAB's own
+installation and Windows system files are outside this project tree.
 No GitHub account or Python installation is needed on the server.
 
 **Scope:** independently generate up to 176 *new* confirmed 2 ms loading
