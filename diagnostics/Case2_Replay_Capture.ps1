@@ -1,14 +1,14 @@
 param([string]$Base='D:\HWC',[string]$MatlabExe='E:\MATLAB2023\bin\matlab.exe')
 $ErrorActionPreference='Stop'
 $src=Join-Path $Base 'v2\code'
-foreach($p in @($MatlabExe,"$src\models\Case2_RLC_CPL.slx","$src\campaign\case2_rlc_simulate.m","$src\data\protocol.json","$src\data\candidates.json")){
+foreach($p in @($MatlabExe,"$src\models\Case2_RLC_CPL.slx","$src\development\case2\rlc\case2_rlc_simulate.m","$src\data\protocol.json","$src\data\candidates.json")){
     if(-not(Test-Path -LiteralPath $p -PathType Leaf)){throw "Missing: $p"}
 }
 $out=Join-Path $Base ('gpu_replay_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff'))
 New-Item -ItemType Directory -Path $out | Out-Null
 Copy-Item -LiteralPath $src -Destination "$out\code" -Recurse
 New-Item -ItemType Directory -Path "$out\runtime\temp","$out\runtime\prefs" -Force | Out-Null
-$sim="$out\code\campaign\case2_rlc_simulate.m"
+$sim="$out\code\development\case2\rlc\case2_rlc_simulate.m"
 $original=[IO.File]::ReadAllText($sim)
 $hook1="set_param(mdl,'FastRestart','on');"
 $hook2='clock=tic; so=sim(in); record.simulation_seconds=toc(clock);'
