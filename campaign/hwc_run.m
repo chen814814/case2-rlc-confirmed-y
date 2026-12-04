@@ -11,6 +11,7 @@ installed=ver;
 assert(any(strcmp({installed.Name},'Simulink')),'Simulink is not installed.');
 assert(any(strcmp({installed.Name},'Simscape')),'Simscape is not installed.');
 assert(any(strcmp({installed.Name},'Simscape Electrical')),'Simscape Electrical is not installed.');
+assert(~isempty(which('sps_lib')),'Specialized Power Systems library (sps_lib) is unavailable.');
 model=fullfile(code,'models','Case2_RLC_CPL.slx');
 protocol=jsondecode(fileread(fullfile(code,'data','protocol.json')));
 pool=jsondecode(fileread(fullfile(code,'data','candidates.json')));
