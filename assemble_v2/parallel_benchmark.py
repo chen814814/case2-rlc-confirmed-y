@@ -61,9 +61,14 @@ def prepare_worker(run_dir, state_ids, production, source):
     atomic_json(worklist, state_ids)
     entry = source / 'campaign_v2'
     runner = entry / 'hwc_run.m'
+    simulator_dir = root / 'code' / 'development' / 'case2' / 'rlc'
+    simulator = simulator_dir / 'case2_rlc_simulate.m'
     command = (
         f"addpath({quote(entry)},'-begin');"
+        f"addpath({quote(simulator_dir)},'-begin');"
         f"assert(strcmpi(which('hwc_run'),{quote(runner)}),'Benchmark entry point shadowed');"
+        f"assert(strcmpi(which('case2_rlc_simulate'),{quote(simulator)}),"
+        f"'Frozen V2 simulator was shadowed');"
         f"Simulink.fileGenControl('set','CacheFolder',{quote(root / 'runtime' / 'cache')},"
         f"'CodeGenFolder',{quote(root / 'runtime' / 'codegen')},'createDir',true);"
         f"hwc_run({quote(root)},Inf,'','',{quote(worklist)});"
