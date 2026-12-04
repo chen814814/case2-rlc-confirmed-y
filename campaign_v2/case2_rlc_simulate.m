@@ -71,7 +71,11 @@ end
 
 function close_model(mdl)
     if bdIsLoaded(mdl)
-        try set_param(mdl,'FastRestart','off'); catch, end
+        if strcmp(get_param(mdl,'FastRestart'),'on')
+            set_param(mdl,'FastRestart','off');
+        end
+        assert(strcmp(get_param(mdl,'FastRestart'),'off'), ...
+            'Fast Restart must be disabled before model close.');
         close_system(mdl,0);
     end
 end
