@@ -26,7 +26,10 @@ $held = $false
 try {
     $held = $mutex.WaitOne(0)
     if (-not $held) { throw 'Campaign already running. Use -Action Status in another PowerShell.' }
-    New-Item -ItemType Directory -Force -Path (Join-Path $Base 'logs') | Out-Null
+    foreach ($folder in @('logs', 'runtime\temp', 'runtime\cache',
+                          'runtime\codegen', 'runtime\matlab_prefs_R2023b')) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Base $folder) | Out-Null
+    }
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $log = Join-Path $Base ("logs\hwc_{0}_{1}.log" -f $Action.ToLowerInvariant(), $stamp)
     $errlog = Join-Path $Base ("logs\hwc_{0}_{1}.stderr.log" -f $Action.ToLowerInvariant(), $stamp)
@@ -34,11 +37,27 @@ try {
     if ($Action -eq 'Pilot') { $limit = '1' }
     $quotedBase = $Base.Replace("'", "''")
     $quotedCode = (Join-Path $code 'campaign').Replace("'", "''")
-    $commandText = "addpath('$quotedCode'); hwc_run('$quotedBase',$limit);"
+    $commandText = "cd('$quotedBase'); addpath('$quotedCode'); Simulink.fileGenControl('set','CacheFolder',fullfile('$quotedBase','runtime','cache'),'CodeGenFolder',fullfile('$quotedBase','runtime','codegen'),'createDir',true); hwc_run('$quotedBase',$limit);"
     Write-Host "MATLAB: $MatlabExe"
     Write-Host "Mode: $Action; output: $Base; log: $log"
-    $process = Start-Process -FilePath $MatlabExe -ArgumentList @('-batch', ('"' + $commandText + '"')) `
-        -NoNewWindow -Wait -PassThru -RedirectStandardOutput $log -RedirectStandardError $errlog
+    # Scope MATLAB startup preferences and temporary files to this child process.
+    $oldEnvironment = @{
+        TEMP = $env:TEMP; TMP = $env:TMP; TMPDIR = $env:TMPDIR
+        MATLAB_PREFDIR = $env:MATLAB_PREFDIR
+    }
+    try {
+        $env:TEMP = Join-Path $Base 'runtime\temp'
+        $env:TMP = $env:TEMP
+        $env:TMPDIR = $env:TEMP
+        $env:MATLAB_PREFDIR = Join-Path $Base 'runtime\matlab_prefs_R2023b'
+        $process = Start-Process -FilePath $MatlabExe -ArgumentList @('-batch', ('"' + $commandText + '"')) `
+            -WorkingDirectory $Base -NoNewWindow -Wait -PassThru `
+            -RedirectStandardOutput $log -RedirectStandardError $errlog
+    } finally {
+        foreach ($name in $oldEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $oldEnvironment[$name], 'Process')
+        }
+    }
     if ($process.ExitCode -ne 0) {
         Get-Content -LiteralPath $log -Tail 30 -ErrorAction SilentlyContinue
         Get-Content -LiteralPath $errlog -Tail 30 -ErrorAction SilentlyContinue
