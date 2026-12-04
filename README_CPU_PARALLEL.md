@@ -71,6 +71,46 @@ V2 assembly audit after a batch to check the combined dataset and restoration
 ranking. Workers never choose overlapping candidates in one batch; the mutex
 also prevents a serial V2 run from starting during the batch.
 
+## While the existing serial campaign is still running
+
+`--stage-only` can compute a separate, small candidate batch **now** without
+stopping the serial MATLAB process. It copies inputs to worker folders, starts
+two new MATLAB processes, and writes results only below `D:\HWC\parallel_campaign`.
+It does not edit any production MAT, outcome, label CSV, model, or checkpoint.
+The new MATLAB processes share the machine's CPU, memory, and licenses, so the
+existing run can become slower or a new process can fail to acquire a license.
+This is an isolated calculation pending validation, not yet a training sample.
+
+Inspect `D:\HWC\v2\results\progress.json` and pick a future state ID far enough
+ahead of the current `candidate`. Example (only if the serial run is still well
+before V0500):
+
+```powershell
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only --start-at V0500 `
+    --workers 2 --max-candidates 2 --plan-only
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only --start-at V0500 `
+    --workers 2 --max-candidates 2
+```
+
+The second command prints the batch directory. If it is interrupted, rerun
+with `--stage-only --batch <that-directory>` to resume cached MAT records.
+Another staged batch automatically skips IDs already assigned to unfinished
+batches. If the serial queue later reaches the same state before staged results
+are merged, the merge detects the duplicate and stops; it never overwrites it.
+
+After the serial process exits and the serial-versus-parallel benchmark passes,
+merge the completed staged batch with the production mutex:
+
+```powershell
+& $py "$source\parallel_campaign.py" --base D:\HWC --merge-only `
+    --batch 'D:\HWC\parallel_campaign\BATCH_NAME' --benchmark-report $report
+```
+
+If a staged state was already processed by the serial run, retain the staged
+batch for audit; its MATs stay separate. Do not try to delete or replace the
+serial outcome. Throughput measurements taken while serial jobs are active
+measure a contested machine and should not be compared to an idle baseline.
+
 ### Validation boundaries
 
 - Static Python syntax and mocked batch/merge tests can be run off the server.
