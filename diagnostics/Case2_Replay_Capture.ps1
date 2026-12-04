@@ -18,8 +18,11 @@ foreach($h in @($hook1,$hook2)){
 $captureSetup=@'
 set_param(mdl,'SaveFormat','Dataset','SaveState','on', ...
     'StateSaveName','replay_xout','SignalLogging','on', ...
-    'SignalLoggingName','replay_logsout');
+    'SignalLoggingName','replay_logsout', ...
+    'LimitDataPoints','off','Decimation','1');
+set_param(mdl,'SimulationCommand','update');
 case2_replay_ports(mdl);
+case2_replay_sps_ports(mdl,Ts);
 '@
 $patched=$original.Replace($hook1,($captureSetup+[Environment]::NewLine+$hook1))
 $captureHook=@'
@@ -92,10 +95,69 @@ end
 '@ | Set-Content -LiteralPath "$out\case2_replay_ports.m" -Encoding ASCII
 
 @'
+function case2_replay_sps_ports(mdl,Ts)
+% Locate the generated SPS equivalent after model update, before Fast Restart.
+b=[mdl '/powergui/EquivalentModel1/State-Space'];
+bh=getSimulinkBlockHandle(b);
+assert(bh~=-1,'replay:SPSBlock', ...
+    'SPS State-Space block absent after update. No 78-input replay is possible.');
+p=get_param(bh,'PortHandles');
+assert(~isempty(p.Inport),'replay:SPSInput','SPS equivalent has no input ports.');
+port_map=struct('port',{},'source_block',{},'source_port',{},'signal_name',{});
+for j=1:numel(p.Inport)
+    line=get_param(p.Inport(j),'Line');
+    assert(line~=-1,'replay:SPSInput','Unconnected SPS input port %d.',j);
+    source=get_param(line,'SrcPortHandle');
+    assert(source>0,'replay:SPSInput','Missing source for SPS input port %d.',j);
+    label=sprintf('replay_sps_u_%d',j);
+    try
+        set_param(source,'DataLogging','on','DataLoggingNameMode','Custom', ...
+            'DataLoggingName',label,'DataLoggingLimitDataPoints','off', ...
+            'DataLoggingDecimateData','off');
+    catch err
+        error('replay:SPSInputLogging','Cannot log SPS input port %d: %s',j,err.message);
+    end
+    port_map(end+1)=struct('port',j,'source_block',get_param(source,'Parent'), ...
+        'source_port',get_param(source,'PortNumber'),'signal_name',label); %#ok<AGROW>
+    fprintf('SPS input %d: %s, source %s\n',j,label,get_param(source,'Parent'));
+end
+sps=power_analyze(mdl,'structure');
+assert(size(sps.A,1)==33 && size(sps.B,2)==78 && size(sps.C,1)==132 && ...
+    size(sps.inputs,1)==78,'replay:SPSMapping', ...
+    'SPS matrix/input ordering does not match the expected 33/78/132 structure.');
+root=fileparts(which('case2_replay_main'));
+tag=sprintf('dt%d',round(Ts*1e6));
+save(fullfile(root,['sps_structure_' tag '.mat']),'sps','port_map','-v7');
+end
+'@ | Set-Content -LiteralPath "$out\case2_replay_sps_ports.m" -Encoding ASCII
+
+@'
 function case2_replay_save(so,rec,mdl,Ts)
 root=fileparts(mfilename('fullpath'));
 tag=sprintf('dt%d',round(Ts*1e6));
 states=unpack(so,'replay_xout'); signals=unpack(so,'replay_logsout');
+idx=contains({states.path},[mdl '/powergui/EquivalentModel1/State-Space']);
+assert(nnz(idx)==1,'replay:SPSState','Missing or ambiguous SPS state vector.');
+sps_state=states(idx);
+assert(size(sps_state.data,2)==33 && sps_state.time(1)<=Ts+1e-10 && ...
+    sps_state.time(end)>=.0125-Ts-1e-10, ...
+    'replay:SPSState','33 SPS states are not recorded over the complete 12.5 ms.');
+names_u={signals.name};
+sel=find(startsWith(names_u,'replay_sps_u_'));
+assert(~isempty(sel),'replay:SPSInput','SPS input logging returned no signals.');
+input_ports=zeros(1,numel(sel)); width=0;
+for j=1:numel(sel)
+    row=signals(sel(j));
+    parsed=sscanf(row.name,'replay_sps_u_%d');
+    assert(numel(parsed)==1 && parsed>=1 && ...
+        size(row.data,1)==numel(row.time) && row.time(1)<=Ts+1e-10 && ...
+        row.time(end)>=.0125-Ts-1e-10,'replay:SPSInput', ...
+        'Incomplete SPS input port recording: %s.',row.name);
+    input_ports(j)=parsed; width=width+size(row.data,2);
+end
+assert(numel(unique(input_ports))==numel(sel) && ...
+    isequal(sort(input_ports),1:numel(sel)) && width==78, ...
+    'replay:SPSInput','Captured SPS input width %d across %d ports, expected 78.',width,numel(sel));
 measurements=struct();
 names={'dataset_Vbus1','dataset_Vbus2','dataset_Ifeed1','dataset_Ifeed2', ...
     'dataset_Itru','cpl1_V_cpl','cpl2_V_cpl','cpl1_I_cpl','cpl2_I_cpl', ...
@@ -109,6 +171,7 @@ for i=1:numel(names)
     end
 end
 known=struct('Ts',Ts,'state_id','N0001','lambda',1,'short_capture',true, ...
+    'sps_input_width',width,'sps_input_ports',numel(sel), ...
     'stop_event',char(so.SimulationMetadata.ExecutionInfo.StopEvent), ...
     'wall_seconds',rec.simulation_seconds);
 inv={};
@@ -124,6 +187,7 @@ end
 save(fullfile(root,['capture_' tag '.mat']),'states','signals','measurements','known','inv','-v7');
 last=NaN; if isfield(measurements,'dataset_Vbus1'), last=measurements.dataset_Vbus1.time(end); end
 summary=struct('known',known,'last_bus_time',last,'state_count',numel(states), ...
+    'sps_state_samples',numel(sps_state.time), ...
     'signal_count',numel(signals),'measurements',{fieldnames(measurements)}, ...
     'state_paths',{{states.path}},'signal_names',{{signals.name}},'candidate_blocks',{inv});
 f=fopen(fullfile(root,['summary_' tag '.json']),'w');
