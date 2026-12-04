@@ -250,7 +250,11 @@ paths=[dir(fullfile(root,'campaign','*.m'));dir(fullfile(root,'development','cas
     dir(fullfile(root,'development','dataset','*.m'));dir(fullfile(root,'data','*.json')); ...
     dir(fullfile(root,'models','*.slx'))];
 apn=dir(fullfile(root,'development','case2','Aircraft_Power_Network','**','*'));
-paths=[paths;apn(~[apn.isdir])];
+% ssc_build generates these files after the identity is frozen. They are
+% cache artifacts, not source inputs, and must not invalidate a resume.
+generated=startsWith({apn.name},'LeadAcidBattery_lib.') | ...
+    contains({apn.folder},[filesep 'sscprj']);
+paths=[paths;apn(~[apn.isdir] & ~generated)];
 names=cell(1,numel(paths));
 for k=1:numel(paths)
     p=fullfile(paths(k).folder,paths(k).name);
