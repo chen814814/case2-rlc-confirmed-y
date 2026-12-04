@@ -247,6 +247,7 @@ def assemble(base, pilot):
                       old_graph_sha256=sha(old_path),
                       extractor_sha256=sha(Path(__file__).with_name('rlc_features.py')))
         atomic_json(root / 'results' / 'pilot_graph_verified.json', status)
+        atomic_json(root / 'results' / 'assembly_status.json', status)
         return status
     counts = Counter(x['partition'] for x in new)
     sizes = Counter(len(o['factors']) for o in usable_outcomes)

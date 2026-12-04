@@ -16,7 +16,7 @@ and only a qualified confirmed Y counts toward the 300-sample target.
 The first V2 Pilot repeats **N0001** once in an independent directory and
 requires the original λ interval and Y to match exactly. It then runs the
 **same graph-feature extractor** as the original 24 confirmed samples on the
-new independent observation. This is the gate before any full run. The Pilot
+new independent observation **before** beginning the Y scan. This is the gate before any full run. The Pilot
 will consume approximately another candidate's simulation time.
 
 ## Requirements
@@ -83,3 +83,6 @@ next λ through a From Workspace signal. The Pilot requires agreement with
 the already confirmed N0001 before the full run is enabled. No speedup is
 claimed until the wall time is measured on this server. If Fast Restart is
 unsupported by the actual model or changes the result, the Pilot blocks.
+Each later candidate also runs full graph input qualification before its
+high-loading boundary scan; rejected inputs stop after the two observation
+MATs, avoiding a boundary run that could never yield a trainable graph.

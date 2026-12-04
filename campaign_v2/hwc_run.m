@@ -20,7 +20,8 @@ assert(strcmp(case2_rlc_sha256(model),protocol.model_sha256),'Model SHA-256 mism
 assert(abs(protocol.supply.ramp_end-protocol.supply.ramp_start-.002)<1e-12);
 assert(isequal(protocol.observation.Ts(:),[1e-5;5e-6]));
 assert(protocol.goal_new==276 && protocol.width==.005);
-folders={'results','results/raw','results/outcomes','runtime','logs'};
+folders={'results','results/raw','results/outcomes', ...
+    'results/qualification','results/qualification_results','runtime','logs'};
 for k=1:numel(folders),folder=fullfile(base,folders{k});if ~isfolder(folder),mkdir(folder);end,end
 identity=code_identity(code);
 identityFile=fullfile(base,'results','identity.json');
@@ -119,6 +120,25 @@ if ~gate.passed
     result.reason=gate.reason;result.simulation_attempts_this_session=attempts-first;
     return;
 end
+python=getenv('HWC_PYTHON_EXE');
+assert(isfile(python),'Network input verifier Python executable missing.');
+spec=fullfile(base,'results','qualification',[s.id '.json']);
+atomic_json(spec,struct('state_id',s.id,'parameters',s.parameters, ...
+    'observation_paths',{paths}));
+verifier=fullfile(base,'code','assemble_v2','qualify.py');
+command=sprintf('"%s" "%s" --base "%s" --spec "%s"', ...
+    python,verifier,fileparts(base),spec);
+[exitCode,verificationOutput]=system(command);
+assert(exitCode==0,'Graph input verifier failed: %s',verificationOutput);
+qualifiedPath=fullfile(base,'results','qualification_results',[s.id '.json']);
+qualified=jsondecode(fileread(qualifiedPath));
+assert(strcmp(qualified.state_id,s.id),'Graph input verifier state mismatch.');
+if ~qualified.passed
+    result.reason=['network_input_rejected: ' qualified.reason];
+    result.simulation_attempts_this_session=attempts-first;
+    return;
+end
+fprintf('[graph input passed] %s\n',s.id);
 low=[];high=[];coarseLow=[];coarseHigh=[];metricLow=[];metricHigh=[];
 lowPath='';highPath='';
 for k=1:numel(c.guards)

@@ -25,6 +25,7 @@ if (-not $PythonExe) {
 if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe)) {
     throw 'Python with numpy and scipy is required to verify the exact graph inputs before Run.'
 }
+$env:HWC_PYTHON_EXE = $PythonExe
 $assembly = Join-Path $v2 'code\assemble_v2\assemble.py'
 if (-not (Test-Path -LiteralPath $assembly)) { throw "Missing $assembly" }
 if ($Action -eq 'Run' -and -not (Test-Path -LiteralPath (Join-Path $v2 'results\pilot_verified.json'))) {

@@ -31,6 +31,7 @@ foreach ($required in @(
     (Join-Path $PublicSource 'campaign_v2\case2_rlc_simulate.m'),
     (Join-Path $PublicSource 'planning\generate_plan_v2.py'),
     (Join-Path $PublicSource 'assemble_v2\assemble.py'),
+    (Join-Path $PublicSource 'assemble_v2\qualify.py'),
     (Join-Path $PublicSource 'assemble_v2\rlc_features.py'),
     (Join-Path $PublicSource 'assemble_v2\requirements.txt'),
     (Join-Path $PublicSource 'Monitor_HWC_V2.ps1'),
@@ -82,7 +83,7 @@ try {
             $parameters[$field.Name] = [double]$parameters[$field.Name] * [double]$field.Value
         }
         [void]$candidates.Add([ordered]@{id = $row.id; parameters = $parameters; `
-            factors = $row.factors; cohort = $row.cohort; restored_keys = $row.restored_keys})
+            factors = $row.factors; cohort = $row.cohort})
     }
     $protocol.schema = 'hwc_confirmed_y_protocol_v2'
     $protocol.goal_new = 276
@@ -101,6 +102,8 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $target 'assemble_v2') | Out-Null
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\assemble.py') `
         -Destination (Join-Path $target 'assemble_v2\assemble.py') -Force
+    Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\qualify.py') `
+        -Destination (Join-Path $target 'assemble_v2\qualify.py') -Force
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\rlc_features.py') `
         -Destination (Join-Path $target 'assemble_v2\rlc_features.py') -Force
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\requirements.txt') `
