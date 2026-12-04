@@ -35,6 +35,7 @@ end
 old=jsondecode(fileread(fullfile(code,'data','old_confirmed_24.json')));
 assert(numel(old)==24 && all(strcmp({old.tier},'confirmed')));
 guard=case2_rlc_context(code,fullfile(base,'runtime')); %#ok<NASGU>
+try
 attempts=0;sessionStart=tic;outcomes=fullfile(base,'results','outcomes');
 for k=1:min(numel(pool.candidates),maxCandidates)
     done=dir(fullfile(outcomes,'*.json'));
@@ -120,6 +121,24 @@ write_labels(base,old);
 progress(base,numel(done),numel(pool.candidates),accepted,attempts,status,'');
 fprintf('HWC STATUS: %s; new confirmed %d/%d; combined %d/%d; candidates finished %d/%d\n', ...
     status,accepted,protocol.goal_new,24+accepted,24+protocol.goal_new,numel(done),numel(pool.candidates));
+catch err
+    release_v2_model();
+    clear guard;
+    rethrow(err);
+end
+release_v2_model();
+clear guard;
+end
+
+function release_v2_model()
+mdl='Case2_RLC_CPL';
+if ~bdIsLoaded(mdl),return;end
+if strcmp(get_param(mdl,'FastRestart'),'on')
+    set_param(mdl,'FastRestart','off');
+end
+assert(strcmp(get_param(mdl,'FastRestart'),'off'), ...
+    'Fast Restart must be disabled before closing the model.');
+close_system(mdl,0);
 end
 
 function [result,attempts]=run_candidate(base,model,c,s,attempts,index,accepted,total)
