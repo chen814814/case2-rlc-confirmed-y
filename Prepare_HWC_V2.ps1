@@ -31,6 +31,7 @@ foreach ($required in @(
     (Join-Path $PublicSource 'campaign_v2\case2_rlc_simulate.m'),
     (Join-Path $PublicSource 'planning\generate_plan_v2.py'),
     (Join-Path $PublicSource 'assemble_v2\assemble.py'),
+    (Join-Path $PublicSource 'assemble_v2\ranking.py'),
     (Join-Path $PublicSource 'assemble_v2\qualify.py'),
     (Join-Path $PublicSource 'assemble_v2\rlc_features.py'),
     (Join-Path $PublicSource 'assemble_v2\requirements.txt'),
@@ -102,6 +103,8 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $target 'assemble_v2') | Out-Null
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\assemble.py') `
         -Destination (Join-Path $target 'assemble_v2\assemble.py') -Force
+    Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\ranking.py') `
+        -Destination (Join-Path $target 'assemble_v2\ranking.py') -Force
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\qualify.py') `
         -Destination (Join-Path $target 'assemble_v2\qualify.py') -Force
     Copy-Item -LiteralPath (Join-Path $PublicSource 'assemble_v2\rlc_features.py') `

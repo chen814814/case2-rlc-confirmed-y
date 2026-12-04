@@ -7,6 +7,7 @@ sys.path.insert(0, str(ROOT / 'planning'))
 sys.path.insert(0, str(ROOT / 'assemble_v2'))
 from generate_plan_v2 import make_plan, key
 from assemble import restored_truth
+from ranking import child_keys, factor_key, rank_audit, schedule
 
 
 class DesignTests(unittest.TestCase):
@@ -31,6 +32,30 @@ class DesignTests(unittest.TestCase):
         self.assertGreaterEqual(sum(len({k[0] for k in r['factors']}) == 3
                                     for r in prefix), 40)
         self.assertEqual({r['cohort'] for r in prefix}, {'train', 'val', 'test'})
+
+    def test_test_queue_closes_controls_before_each_base(self):
+        audit = schedule(self.plan, 20, 5)
+        ordered = audit['candidate_ids']
+        by_id = {r['id']: r for r in self.plan}
+        self.assertCountEqual(ordered, by_id.keys())
+        seen = set()
+        for state in ordered:
+            row = by_id[state]
+            if row['cohort'] == 'test':
+                self.assertTrue(all(not child or child in seen
+                                    for child in child_keys(row).values()))
+                seen.add(factor_key(row['factors']))
+        self.assertGreaterEqual(audit['closed_test_groups_first_276_after']['3'], 5)
+
+    def test_rank_gate_requires_triples_and_strictly_test_evidence(self):
+        strict = [dict(cohort='test', status='strict_first', changed=['R', 'L'],
+                       best='R') for _ in range(20)]
+        triples = [dict(cohort='train', status='strict_first', changed=['R','L','C'],
+                        best='C') for _ in range(5)]
+        self.assertFalse(rank_audit(strict + triples, 20, 5)['passed'])
+        for triple in triples:
+            triple['cohort'] = 'test'
+        self.assertTrue(rank_audit(strict + triples, 20, 5)['passed'])
 
     def test_strict_winner_uses_real_restored_intervals(self):
         rows = [dict(state_id='base', factors={'Rf1': 1.2, 'Cf2': .8},

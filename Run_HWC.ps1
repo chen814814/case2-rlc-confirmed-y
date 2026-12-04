@@ -1,7 +1,10 @@
 param(
     [ValidateSet('Pilot','Run','Status')][string]$Action = 'Pilot',
     [string]$Base = 'D:\HWC',
-    [string]$MatlabExe = ''
+    [string]$MatlabExe = '',
+    [string]$RankCampaignDirectory = '',
+    [string]$RankPlan = '',
+    [string]$RankCheck = ''
 )
 $ErrorActionPreference = 'Stop'
 $code = Join-Path $Base 'code'
@@ -37,7 +40,22 @@ try {
     if ($Action -eq 'Pilot') { $limit = '1' }
     $quotedBase = $Base.Replace("'", "''")
     $quotedCode = (Join-Path $code 'campaign').Replace("'", "''")
-    $commandText = "cd('$quotedBase'); addpath('$quotedCode'); assert(startsWith(lower(tempdir),lower(fullfile('$quotedBase','runtime','temp'))),'MATLAB tempdir is outside HWC'); assert(startsWith(lower(prefdir),lower(fullfile('$quotedBase','runtime','matlab_prefs_R2023b'))),'MATLAB prefdir is outside HWC'); Simulink.fileGenControl('set','CacheFolder',fullfile('$quotedBase','runtime','cache'),'CodeGenFolder',fullfile('$quotedBase','runtime','codegen'),'createDir',true); fprintf('MATLAB paths: cwd=%s; temp=%s; prefs=%s\n',pwd,tempdir,prefdir); hwc_run('$quotedBase',$limit);"
+    $invokeCampaign = "hwc_run('$quotedBase',$limit);"
+    if ($RankCampaignDirectory -or $RankPlan -or $RankCheck) {
+        if ($Action -ne 'Run' -or -not ($RankCampaignDirectory -and $RankPlan -and $RankCheck)) {
+            throw 'Rank plan, campaign directory and checker must all be supplied for Run.'
+        }
+        $rankRunner = Join-Path $RankCampaignDirectory 'hwc_run.m'
+        foreach ($file in @($rankRunner, $RankPlan, $RankCheck)) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing rank input: $file" }
+        }
+        $rankDirectory = $RankCampaignDirectory.Replace("'", "''")
+        $rankRunner = $rankRunner.Replace("'", "''")
+        $rankPlanMatlab = $RankPlan.Replace("'", "''")
+        $rankCheckMatlab = $RankCheck.Replace("'", "''")
+        $invokeCampaign = "addpath('$rankDirectory','-begin'); assert(strcmpi(which('hwc_run'),'$rankRunner'),'Ranked campaign entry point was shadowed'); hwc_run('$quotedBase',$limit,'$rankPlanMatlab','$rankCheckMatlab');"
+    }
+    $commandText = "cd('$quotedBase'); addpath('$quotedCode'); assert(startsWith(lower(tempdir),lower(fullfile('$quotedBase','runtime','temp'))),'MATLAB tempdir is outside HWC'); assert(startsWith(lower(prefdir),lower(fullfile('$quotedBase','runtime','matlab_prefs_R2023b'))),'MATLAB prefdir is outside HWC'); Simulink.fileGenControl('set','CacheFolder',fullfile('$quotedBase','runtime','cache'),'CodeGenFolder',fullfile('$quotedBase','runtime','codegen'),'createDir',true); fprintf('MATLAB paths: cwd=%s; temp=%s; prefs=%s\n',pwd,tempdir,prefdir); $invokeCampaign"
     Write-Host "MATLAB: $MatlabExe"
     Write-Host "Mode: $Action; output: $Base; log: $log"
     # Scope MATLAB startup preferences and temporary files to this child process.

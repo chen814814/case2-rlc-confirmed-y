@@ -18,6 +18,7 @@ from scipy.io import loadmat
 
 from rlc_features import (COMPONENTS, QUANTITIES, extract_features,
                           graph_schema, virtual_features)
+from ranking import rank_audit, restored_truth
 
 FEATURE_OPTIONS = dict(integral_window_s=.001,
                        minimum_identification_rcond=1e-4,
@@ -151,38 +152,7 @@ def new_sample(outcome, root, nominal, obs, options):
                      changed=list(factors), cohort=outcome['cohort'])
 
 
-def restored_truth(outcomes):
-    indexed = {tuple(sorted(o['factors'].items())): o for o in outcomes}
-    result = []
-    for base in outcomes:
-        factors = base['factors']
-        if len(factors) < 2:
-            continue  # A single repair to nominal is a trivial one-way task.
-        children = {}
-        for part in factors:
-            child_key = tuple(sorted((k, v) for k, v in factors.items() if k != part))
-            child = indexed.get(child_key)
-            if child is not None and child['cohort'] != base['cohort']:
-                raise ValueError('Restoration family crosses a training partition')
-            children[part] = child
-        if any(child is None for child in children.values()):
-            status, best = 'missing_confirmed_restoration_child', None
-        else:
-            winners = [part for part, child in children.items()
-                       if child['lambda_low'] > base['lambda_high'] and
-                       all(part == other or child['lambda_low'] > peer['lambda_high']
-                           for other, peer in children.items())]
-            status, best = ('strict_first' if len(winners) == 1 else
-                            'overlapping_or_non_improving',
-                            winners[0] if len(winners) == 1 else None)
-        result.append(dict(base=base['state_id'], cohort=base['cohort'],
-                           changed=list(factors), status=status, best=best,
-                           children={p: (v['state_id'] if v else None)
-                                     for p, v in children.items()}))
-    return result
-
-
-def assemble(base, pilot):
+def assemble(base, pilot, ranking_plan=None):
     base = base.resolve()
     root = base / 'v2'
     identity = root / 'results' / 'identity.json'
@@ -260,8 +230,14 @@ def assemble(base, pilot):
                 counts['train'] >= 90 and counts['val'] >= 20 and counts['test'] >= 30 and
                 all(component_counts[p] >= 30 for p in COMPONENTS) and
                 cross >= 50 and mixed >= 20)
+    candidates = json.loads((code / 'data' / 'candidates.json').read_text(
+        encoding='utf-8-sig'))['candidates']
+    finished_ids = {p.stem for p in files}
+    pending = [row for row in candidates if row['id'] not in finished_ids]
+    exhausted = not pending
+    audit = rank_audit(truth, ranking_plan['minimum_strict'],
+                       ranking_plan['minimum_strict_triples']) if ranking_plan else None
     if len(new) + 24 < 300 or not balanced:
-        exhausted = len(files) >= len(json.loads((code / 'data' / 'candidates.json').read_text(encoding='utf-8-sig'))['candidates'])
         fail(root, [f'Trainable confirmed graph total {len(new)+24}/300; '
                     f'cardinality={dict(sizes)}, cohorts={dict(counts)}, '
                     f'cross={cross}, RLC triples={mixed}; excluded={len(issues)}'],
@@ -291,7 +267,12 @@ def assemble(base, pilot):
     tmp.replace(output / 'graphs.npz')
     truth_file = output / 'restoration_truth.json'
     atomic_json(truth_file, truth)
-    report = dict(status='READY_FOR_TRAINING', samples=len(merged['sample_id']),
+    research_ready = audit is not None and audit['passed']
+    report = dict(status='READY_FOR_TRAINING' if research_ready else 'READY_FOR_Y_TRAINING',
+                  localization_evaluation='READY' if research_ready else 'INSUFFICIENT_TEST_EVIDENCE',
+                  retryable=audit is not None and not research_ready
+                  and any(row['cohort'] == 'test' for row in pending),
+                  test_rank_audit=audit, samples=len(merged['sample_id']),
                   assembly_id=assembly_fingerprint,
                   original_confirmed=24, new_confirmed=len(new),
                   partitions=dict(Counter(merged['partition'])),
@@ -313,9 +294,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--base', type=Path, default=Path('D:/HWC'))
     parser.add_argument('--pilot', action='store_true')
+    parser.add_argument('--ranking-plan', type=Path)
     args = parser.parse_args()
     try:
-        print(json.dumps(assemble(args.base, args.pilot), ensure_ascii=False, indent=2))
+        plan = (json.loads(args.ranking_plan.read_text(encoding='utf-8-sig'))
+                if args.ranking_plan else None)
+        report = assemble(args.base, args.pilot, plan)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)
+    if plan and report['status'] == 'READY_FOR_Y_TRAINING':
+        sys.exit(3)

@@ -63,15 +63,31 @@ If Python imports fail, first find an installed Python 3.11+ and use:
 After the Pilot, inspect `D:\HWC\v2\results\pilot_verified.json` for the
 original-grid/5 μs equivalence and wall time, and
 `D:\HWC\v2\results\pilot_graph_verified.json` for input compatibility.
-Only then run `-Action Run` using the same V2 script. The run can be stopped
-and resumed with the same command. It automatically retries additional
-candidates if a confirmed Y fails graph extraction. It reports
-`READY_FOR_TRAINING` only when the 24 originals and at least 276 new confirmed
-Y labels pass feature assembly, physical cohort splits, numerical checks and
-minimum diversity checks. Otherwise it reports `BLOCKED` with reasons. A
-strict restoration first place is calculated only if the base and all
-single-component restored children have confirmed, nonoverlapping Y intervals;
-the true winner distribution is reported, never forced.
+Use `-Action Plan` to audit the frozen candidate list without launching MATLAB.
+It reports the number of test groups whose restoration controls are all present
+in the first 276 planned states and in the full pool. The updated queue places
+each test state's individual restoration controls before the base state.
+Candidate IDs, factor values and cohort assignments are preserved.
+
+After the Pilot passes, use `-Action Run` from this downloaded source. It uses
+the same frozen code identity and reads previously saved MAT files under
+`D:\HWC\v2`. The new launcher and scheduling code run from the download itself.
+
+- `READY_FOR_Y_TRAINING`: the 24 original graphs and at least 276 new confirmed
+  graphs passed assembly and diversity checks. The held-out localization
+  evidence is still below the requested count.
+- `READY_FOR_TRAINING`: graph acceptance and held-out localization counts pass.
+  Defaults are at least 20 strict test groups, including at least 5 groups
+  with three degraded components. These are configurable feasibility thresholds
+  (`-MinStrictTest`, `-MinStrictTestTriples`), not a statistical power calculation.
+- `BLOCKED`: the Y dataset has not yet passed its own assembly and diversity checks.
+
+The ranked run continues until both targets pass or the finite candidate queue
+is exhausted. A strict first place requires all individual restoration controls
+and a winner interval entirely better than the base and every competing control.
+Overlaps, non-improvements, missing controls, and winner frequencies are
+reported in `test_rank_audit`. Only the held-out test cohort counts toward this
+gate. Reused control states can be shared by test groups.
 
 ## Performance experiment and safety
 

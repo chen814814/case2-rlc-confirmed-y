@@ -1,8 +1,10 @@
 param(
-    [ValidateSet('Pilot','Run','Status','Assemble')][string]$Action = 'Pilot',
+    [ValidateSet('Pilot','Run','Status','Assemble','Plan')][string]$Action = 'Pilot',
     [string]$Base = 'D:\HWC',
     [string]$MatlabExe = 'E:\MATLAB2023\bin\matlab.exe',
-    [string]$PythonExe = ''
+    [string]$PythonExe = '',
+    [ValidateRange(1,375)][int]$MinStrictTest = 20,
+    [ValidateRange(1,240)][int]$MinStrictTestTriples = 5
 )
 $ErrorActionPreference = 'Stop'
 $v2 = Join-Path $Base 'v2'
@@ -15,9 +17,11 @@ if ($Action -eq 'Status') {
     return
 }
 if (-not $PythonExe) {
-    $localPython = Join-Path $Base 'python_venv\Scripts\python.exe'
-    if (Test-Path -LiteralPath $localPython) { $PythonExe = $localPython }
-    else {
+    foreach ($relative in @('python_v2_venv\Scripts\python.exe','python_venv\Scripts\python.exe')) {
+        $localPython = Join-Path $Base $relative
+        if (Test-Path -LiteralPath $localPython) { $PythonExe = $localPython; break }
+    }
+    if (-not $PythonExe) {
         $found = Get-Command python.exe -ErrorAction SilentlyContinue
         if ($found) { $PythonExe = $found.Source }
     }
@@ -33,6 +37,24 @@ if ($LASTEXITCODE -ne 0) {
 $env:HWC_PYTHON_EXE = $PythonExe
 $assembly = Join-Path $v2 'code\assemble_v2\assemble.py'
 if (-not (Test-Path -LiteralPath $assembly)) { throw "Missing $assembly" }
+if ($Action -in @('Run','Assemble','Plan')) {
+    $rankCheck = Join-Path $PSScriptRoot 'assemble_v2\ranking.py'
+    $rankAssembly = Join-Path $PSScriptRoot 'assemble_v2\assemble.py'
+    $rankCampaign = Join-Path $PSScriptRoot 'campaign_v2'
+    $rankRunner = Join-Path $PSScriptRoot 'Run_HWC.ps1'
+    $rankInput = Join-Path $v2 'code\data\candidates.json'
+    $planFolder = Join-Path $v2 'runtime\rank_plans'
+    New-Item -ItemType Directory -Force -Path $planFolder | Out-Null
+    $rankPlan = Join-Path $planFolder ("restoration_{0}_{1}.json" -f $MinStrictTest, $MinStrictTestTriples)
+    & $PythonExe $rankCheck --plan $rankInput --output $rankPlan --min-strict $MinStrictTest --min-triples $MinStrictTestTriples
+    if ($LASTEXITCODE -ne 0) { throw 'Held-out restoration candidate audit failed.' }
+    if ($Action -eq 'Plan') { return }
+    $frozenFeature = Get-FileHash -LiteralPath (Join-Path $v2 'code\assemble_v2\rlc_features.py')
+    $rankFeature = Get-FileHash -LiteralPath (Join-Path $PSScriptRoot 'assemble_v2\rlc_features.py')
+    if ($frozenFeature.Hash -ne $rankFeature.Hash) {
+        throw 'The ranked release and frozen campaign differ in graph feature code.'
+    }
+}
 if ($Action -eq 'Run' -and -not (Test-Path -LiteralPath (Join-Path $v2 'results\pilot_verified.json'))) {
     throw 'The N0001 equivalence Pilot has not passed. Do not run the full campaign.'
 }
@@ -40,8 +62,8 @@ if ($Action -eq 'Run' -and -not (Test-Path -LiteralPath (Join-Path $v2 'results\
     throw 'Pilot graph feature assembly has not passed. Do not start full Run.'
 }
 if ($Action -eq 'Assemble') {
-    & $PythonExe $assembly --base $Base
-    if ($LASTEXITCODE -ne 0) { throw "Dataset BLOCKED; inspect $v2\results\assembly_status.json" }
+    & $PythonExe $rankAssembly --base $Base --ranking-plan $rankPlan
+    if ($LASTEXITCODE -ne 0) { throw "Full evaluation criteria pending; inspect $v2\results\assembly_status.json" }
     return
 }
 $maxPasses = 1
@@ -49,8 +71,15 @@ if ($Action -eq 'Run') { $maxPasses = 1180 }
 for ($pass = 0; $pass -lt $maxPasses; $pass++) {
     $before = @(Get-ChildItem -LiteralPath (Join-Path $v2 'results\outcomes') `
         -Filter '*.json' -File -ErrorAction SilentlyContinue).Count
-    & 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile `
-        -ExecutionPolicy Bypass -File $runner -Action $Action -Base $v2 -MatlabExe $MatlabExe
+    $launcher = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+    if ($Action -eq 'Run') {
+        & $launcher -NoProfile -ExecutionPolicy Bypass -File $rankRunner -Action Run `
+            -Base $v2 -MatlabExe $MatlabExe -RankCampaignDirectory $rankCampaign `
+            -RankPlan $rankPlan -RankCheck $rankCheck
+    } else {
+        & $launcher -NoProfile -ExecutionPolicy Bypass -File $runner -Action Pilot `
+            -Base $v2 -MatlabExe $MatlabExe
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "V2 $Action failed. Inspect $v2\logs; saved MAT files remain available."
     }
@@ -59,7 +88,7 @@ for ($pass = 0; $pass -lt $maxPasses; $pass++) {
         if ($LASTEXITCODE -ne 0) { throw "V2 Pilot graph check BLOCKED; inspect $v2\results\assembly_status.json" }
         return
     }
-    & $PythonExe $assembly --base $Base
+    & $PythonExe $rankAssembly --base $Base --ranking-plan $rankPlan
     if ($LASTEXITCODE -eq 0) { return }
     $statusPath = Join-Path $v2 'results\assembly_status.json'
     if (-not (Test-Path -LiteralPath $statusPath)) { throw 'Graph assembly failed without a status file.' }

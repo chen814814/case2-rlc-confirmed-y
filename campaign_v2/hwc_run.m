@@ -1,6 +1,7 @@
-function hwc_run(base,maxCandidates)
+function hwc_run(base,maxCandidates,rankPlanPath,rankCheckPath)
 % Independent v2 campaign under D:\HWC\v2; original Pilot is immutable.
 if nargin<2,maxCandidates=Inf;end
+ranked=nargin==4;
 base=char(java.io.File(base).getCanonicalPath());code=fullfile(base,'code');
 addpath(fullfile(code,'campaign'));
 addpath(fullfile(code,'development','case2','rlc'));
@@ -34,10 +35,21 @@ else
 end
 old=jsondecode(fileread(fullfile(code,'data','old_confirmed_24.json')));
 assert(numel(old)==24 && all(strcmp({old.tier},'confirmed')));
+indices=1:numel(pool.candidates);
+if ranked
+    plan=jsondecode(fileread(rankPlanPath));
+    assert(strcmp(plan.schema,'hwc_v2_restoration_schedule_v1'));
+    [found,indices]=ismember(cellstr(string(plan.candidate_ids)),{pool.candidates.id});
+    assert(all(found) && isequal(sort(indices(:))',(1:numel(pool.candidates))), ...
+        'Rank schedule must be a permutation of the frozen candidate pool.');
+end
 guard=case2_rlc_context(code,fullfile(base,'runtime')); %#ok<NASGU>
 try
 attempts=0;sessionStart=tic;outcomes=fullfile(base,'results','outcomes');
-for k=1:min(numel(pool.candidates),maxCandidates)
+limit=min(numel(pool.candidates),maxCandidates);
+k=0;
+while k<limit
+    k=k+1;
     done=dir(fullfile(outcomes,'*.json'));
     accepted=0;
     excluded=feature_exclusions(base);
@@ -46,8 +58,20 @@ for k=1:min(numel(pool.candidates),maxCandidates)
         accepted=accepted+(strcmp(row.status,'confirmed') && ...
             ~any(strcmp(row.state_id,excluded)));
     end
-    if accepted>=protocol.goal_new && balance_pass(outcomes,excluded),break;end
-    candidate=pool.candidates(k);terminal=fullfile(outcomes,[candidate.id '.json']);
+    if accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
+        if ~ranked || rank_pass(base,rankPlanPath,rankCheckPath),break;end
+        pending=indices(k:limit);
+        test=strcmp({pool.candidates(pending).cohort},'test');
+        ids=string({pool.candidates(pending).id})+".json";
+        next=find(test & ~ismember(ids,string({done.name})),1);
+        if isempty(next),break;end
+        % Once the Y target is met, spend the remaining simulations on test controls.
+        j=k+next-1;
+        selected=indices(j);
+        indices(k+1:j)=indices(k:j-1);
+        indices(k)=selected;
+    end
+    candidate=pool.candidates(indices(k));terminal=fullfile(outcomes,[candidate.id '.json']);
     if isfile(terminal),continue;end
     progress(base,k,numel(pool.candidates),accepted,attempts,'input_qualification',candidate.id);
     try
@@ -111,7 +135,11 @@ for j=1:numel(done)
         ~any(strcmp(row.state_id,excluded)));
 end
 if accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
-    status='TARGET_300_CONFIRMED_LABELS_PENDING_GRAPH_AUDIT';
+    if ranked && ~rank_pass(base,rankPlanPath,rankCheckPath)
+        status='Y_TARGET_MET_TEST_RANK_TARGET_PENDING';
+    else
+        status='TARGET_300_CONFIRMED_LABELS_PENDING_GRAPH_AUDIT';
+    end
 elseif numel(done)==numel(pool.candidates)
     status='CANDIDATE_POOL_EXHAUSTED_PENDING_GRAPH_AUDIT';
 else
@@ -336,6 +364,16 @@ if isfile(path)
     assert(strcmp(data.schema,'hwc_v2_feature_exclusions_v1'));
     excluded=string(data.state_ids);
 end
+end
+
+function passed=rank_pass(base,planPath,checkPath)
+python=getenv('HWC_PYTHON_EXE');
+command=sprintf('"%s" "%s" --check "%s" --results "%s"', ...
+    python,checkPath,planPath,fullfile(base,'results'));
+[exitCode,output]=system(command);
+assert(ismember(exitCode,[0 3]),'Held-out restoration check failed: %s',output);
+fprintf('[test restoration] %s',output);
+passed=exitCode==0;
 end
 
 function passed=balance_pass(directory,excluded)
