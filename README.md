@@ -46,6 +46,12 @@ Move-Item -LiteralPath $source -Destination (Join-Path $base 'code')
 
 `Bootstrap_HWC.ps1` verifies the checksum of the private asset ZIP and the
 archived Simulink model. It will stop if the ZIP was not copied to `D:\HWC`.
+It also fetches the official MathWorks APN R2023b tag `23.2.3.5`, verifies its
+archive checksum, and restores only the missing `.mat` and `.ssc` inputs from
+that tag. The private Case2 model and existing APN files are not replaced.
+If an older bootstrap stopped at `com_bus.mat`, download and run
+`Repair_HWC_APN_Assets.ps1` before retrying Pilot. This repair refuses to
+alter an existing simulation campaign and archives a preflight-only identity.
 
 The **Pilot** tries the first *new* candidate. It can end with a rejected
 candidate; that is useful diagnostic evidence. Do not interpret a saved MAT
