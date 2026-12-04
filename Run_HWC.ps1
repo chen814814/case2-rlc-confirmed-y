@@ -37,7 +37,7 @@ try {
     if ($Action -eq 'Pilot') { $limit = '1' }
     $quotedBase = $Base.Replace("'", "''")
     $quotedCode = (Join-Path $code 'campaign').Replace("'", "''")
-    $commandText = "cd('$quotedBase'); addpath('$quotedCode'); Simulink.fileGenControl('set','CacheFolder',fullfile('$quotedBase','runtime','cache'),'CodeGenFolder',fullfile('$quotedBase','runtime','codegen'),'createDir',true); hwc_run('$quotedBase',$limit);"
+    $commandText = "cd('$quotedBase'); addpath('$quotedCode'); assert(startsWith(lower(tempdir),lower(fullfile('$quotedBase','runtime','temp'))),'MATLAB tempdir is outside HWC'); assert(startsWith(lower(prefdir),lower(fullfile('$quotedBase','runtime','matlab_prefs_R2023b'))),'MATLAB prefdir is outside HWC'); Simulink.fileGenControl('set','CacheFolder',fullfile('$quotedBase','runtime','cache'),'CodeGenFolder',fullfile('$quotedBase','runtime','codegen'),'createDir',true); fprintf('MATLAB paths: cwd=%s; temp=%s; prefs=%s\n',pwd,tempdir,prefdir); hwc_run('$quotedBase',$limit);"
     Write-Host "MATLAB: $MatlabExe"
     Write-Host "Mode: $Action; output: $Base; log: $log"
     # Scope MATLAB startup preferences and temporary files to this child process.
