@@ -38,8 +38,8 @@ def digest(path):
 
 
 @contextmanager
-def production_lock():
-    """Use the same named mutex as Run_HWC.ps1; do not steal a live run."""
+def named_lock(name):
+    """Use the serial campaign mutex for merges, a distinct staging mutex for staging."""
     import ctypes
     from ctypes import wintypes
 
@@ -50,7 +50,7 @@ def production_lock():
     kernel.WaitForSingleObject.restype = wintypes.DWORD
     kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel.CreateMutexW(None, False, "Global\\Case2RLC_HWC_ConfirmedY")
+    handle = kernel.CreateMutexW(None, False, name)
     if not handle:
         raise OSError(ctypes.get_last_error(), "Cannot acquire production mutex")
     result = kernel.WaitForSingleObject(handle, 0)
@@ -64,7 +64,11 @@ def production_lock():
         kernel.CloseHandle(handle)
 
 
-def prerequisites(base, source, report):
+def production_lock():
+    return named_lock("Global\\Case2RLC_HWC_ConfirmedY")
+
+
+def prerequisites(base, source, report, require_benchmark=True):
     production = base / "v2"
     for item in ("identity.json", "pilot_verified.json", "pilot_graph_verified.json"):
         if not (production / "results" / item).is_file():
@@ -76,22 +80,35 @@ def prerequisites(base, source, report):
         raise ValueError("Frozen V2 simulator differs from benchmarked source")
     if digest(source / "assemble_v2" / "rlc_features.py") != digest(production / "code" / "assemble_v2" / "rlc_features.py"):
         raise ValueError("Frozen graph feature code differs")
-    if not report.is_file() or base / "benchmarks" not in report.resolve().parents:
-        raise ValueError("Supply a benchmark.json under D:\\HWC\\benchmarks")
-    verified = read(report)
-    if verified.get("status") not in ("COMPARABLE_STRICT_TRIPLE", "EQUIVALENT_BUT_STRICT_TRIPLE_UNVERIFIED"):
-        raise ValueError("Serial versus two-process quality benchmark has not passed")
-    if verified.get("quality", {}).get("max_normalized_waveform_delta") is None:
-        raise ValueError("Benchmark lacks waveform comparison")
+    if require_benchmark:
+        if report is None or not report.is_file() or base / "benchmarks" not in report.resolve().parents:
+            raise ValueError("Supply a benchmark.json under D:\\HWC\\benchmarks")
+        verified = read(report)
+        if verified.get("status") not in ("COMPARABLE_STRICT_TRIPLE", "EQUIVALENT_BUT_STRICT_TRIPLE_UNVERIFIED"):
+            raise ValueError("Serial versus two-process quality benchmark has not passed")
+        if verified.get("quality", {}).get("max_normalized_waveform_delta") is None:
+            raise ValueError("Benchmark lacks waveform comparison")
     return production
 
 
-def select_states(production, maximum):
+def select_states(production, maximum, start_at=None):
     pool = read(production / "code" / "data" / "candidates.json")
     if pool.get("schema") != "hwc_candidate_pool_v2":
         raise ValueError("Unexpected candidate schema")
     outcomes = production / "results" / "outcomes"
-    return [row["id"] for row in pool["candidates"] if row["id"] != "N0001"
+    reserved = set()
+    for batch in (production.parent / "parallel_campaign").glob("*/batch.json"):
+        manifest = read(batch)
+        if manifest.get("status") in ("RUNNING", "WORKERS_DONE"):
+            reserved.update(state for group in manifest.get("allocations", []) for state in group)
+    candidates = pool["candidates"]
+    if start_at is not None:
+        positions = [i for i, row in enumerate(candidates) if row["id"] == start_at]
+        if not positions:
+            raise ValueError(f"Candidate ID does not exist: {start_at}")
+        candidates = candidates[positions[0]:]
+    return [row["id"] for row in candidates if row["id"] != "N0001"
+            and row["id"] not in reserved
             and not (outcomes / (row["id"] + ".json")).exists()][:maximum]
 
 
@@ -280,25 +297,37 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=Path("D:/HWC"))
     parser.add_argument("--matlab", type=Path, default=Path("E:/MATLAB2023/bin/matlab.exe"))
-    parser.add_argument("--benchmark-report", type=Path, required=True)
+    parser.add_argument("--benchmark-report", type=Path)
     parser.add_argument("--workers", type=int, choices=(1, 2), default=2)
     parser.add_argument("--max-candidates", type=int, default=4)
     parser.add_argument("--batch", type=Path, help="Resume a previously interrupted batch")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--stage-only", action="store_true",
+                        help="Run isolated workers while serial production continues; never merge")
+    parser.add_argument("--merge-only", action="store_true",
+                        help="Merge a completed staged batch after serial production exits")
+    parser.add_argument("--start-at", help="First candidate ID for a new isolated batch, e.g. V0500")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Run on the Windows MATLAB server")
     if not 1 <= args.max_candidates <= 32:
         parser.error("Choose 1 to 32 complete candidates per invocation")
+    if args.stage_only and args.merge_only:
+        parser.error("Choose either --stage-only or --merge-only")
+    if args.merge_only and not args.batch:
+        parser.error("--merge-only requires --batch")
+    if args.stage_only and not args.batch and not args.start_at:
+        parser.error("New isolated batches require --start-at to avoid the live serial queue")
     base = args.base.resolve()
     source = Path(__file__).resolve().parent
-    production = prerequisites(base, source, args.benchmark_report)
+    production = prerequisites(base, source, args.benchmark_report,
+                               require_benchmark=not args.stage_only)
     if args.plan_only:
-        print(json.dumps(dict(next_states=select_states(production, args.max_candidates),
+        print(json.dumps(dict(next_states=select_states(production, args.max_candidates, args.start_at),
                               workers=args.workers, logical_processors=os.cpu_count()), indent=2))
         return
     matlab = args.matlab.resolve(strict=True)
-    with production_lock():
+    with named_lock("Global\\Case2RLC_HWC_ParallelStaging") if args.stage_only else production_lock():
         if args.batch:
             batch = args.batch.resolve(strict=True)
             if base / "parallel_campaign" not in batch.parents:
@@ -308,7 +337,7 @@ def main():
                 raise ValueError("Production identity changed")
             allocations = manifest["allocations"]
         else:
-            states = select_states(production, args.max_candidates)
+            states = select_states(production, args.max_candidates, args.start_at)
             if not states:
                 print("No unfinished states in the candidate pool")
                 return
@@ -319,7 +348,7 @@ def main():
             batch.mkdir(parents=True)
             manifest = dict(schema="hwc_parallel_batch_v1", allocations=allocations,
                             production_identity=digest(production / "results" / "identity.json"),
-                            status="RUNNING")
+                            status="RUNNING", isolated=args.stage_only)
             atomic_json(batch / "batch.json", manifest)
         print(f"Batch: {batch}; allocations: {allocations}", flush=True)
         if manifest["status"] == "MERGED":
@@ -327,12 +356,19 @@ def main():
             return
         if manifest["status"] not in ("RUNNING", "WORKERS_DONE"):
             raise ValueError("Unknown batch status")
+        if args.merge_only and manifest["status"] != "WORKERS_DONE":
+            raise ValueError("Staged workers have not finished; resume with --stage-only")
+        if not args.stage_only and manifest.get("isolated") and not args.merge_only:
+            raise ValueError("An isolated batch requires --merge-only and a passed benchmark")
         if manifest["status"] == "RUNNING":
             roots = launch_workers(batch, allocations, production, source, matlab, Path(sys.executable))
             manifest["status"] = "WORKERS_DONE"
             atomic_json(batch / "batch.json", manifest)
         else:
             roots = [batch / f"worker{i}" / "v2" for i in range(1, len(allocations) + 1)]
+        if args.stage_only:
+            print(f"STAGED_ONLY: {batch}; no production outcome or MAT files modified", flush=True)
+            return
         merged = merge_batch(allocations, roots, production, source)
         refresh_labels(production)
         manifest.update(status="MERGED", merged=merged)
