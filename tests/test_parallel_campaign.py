@@ -20,6 +20,21 @@ class ParallelCampaignTests(unittest.TestCase):
             (root / 'results' / 'outcomes' / 'V0001.json').write_text('{}')
             self.assertEqual(select_states(root, 2), ['V0002', 'V0003'])
 
+    def test_selection_skips_prior_staged_batches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root = base / 'v2'
+            (root / 'code' / 'data').mkdir(parents=True)
+            (root / 'results' / 'outcomes').mkdir(parents=True)
+            staged = base / 'parallel_campaign' / 'prior'
+            staged.mkdir(parents=True)
+            (staged / 'batch.json').write_text(json.dumps({
+                'status': 'WORKERS_DONE', 'allocations': [['V0500']]}))
+            (root / 'code' / 'data' / 'candidates.json').write_text(json.dumps({
+                'schema': 'hwc_candidate_pool_v2',
+                'candidates': [{'id': x} for x in ('N0001', 'V0500', 'V0501')]}))
+            self.assertEqual(select_states(root, 2, 'V0500'), ['V0501'])
+
     def test_relocate_nested_audit_paths_only(self):
         old = Path('/old/worker/v2')
         new = Path('/new/v2')
