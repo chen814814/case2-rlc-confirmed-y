@@ -75,9 +75,9 @@ def prerequisites(base, source, report, require_benchmark=True):
             raise ValueError(f"V2 Pilot missing: {item}")
     if not (source / "campaign_v2" / "hwc_run.m").is_file():
         raise ValueError("Download the complete hwc-cpu-parallel source archive")
-    simulator = "development/case2/rlc/case2_rlc_simulate.m"
-    if digest(source / "campaign_v2" / "case2_rlc_simulate.m") != digest(production / "code" / simulator):
-        raise ValueError("Frozen V2 simulator differs from benchmarked source")
+    simulator = production / "code" / "development" / "case2" / "rlc" / "case2_rlc_simulate.m"
+    if not simulator.is_file():
+        raise ValueError(f"Frozen V2 simulator missing: {simulator}")
     if digest(source / "assemble_v2" / "rlc_features.py") != digest(production / "code" / "assemble_v2" / "rlc_features.py"):
         raise ValueError("Frozen graph feature code differs")
     if require_benchmark:
@@ -134,6 +134,9 @@ def prepare_worker(batch, number, ids, production):
             (root / "runtime" / name).mkdir(parents=True)
         (root / "benchmark.marker").touch()
         atomic_json(manifest, ids)
+    simulator = Path("development/case2/rlc/case2_rlc_simulate.m")
+    if digest(root / "code" / simulator) != digest(production / "code" / simulator):
+        raise ValueError("Worker simulator differs from frozen production code")
     return root, manifest
 
 
@@ -145,8 +148,13 @@ def launch_workers(batch, allocations, production, source, matlab, python):
             log = root.parent / "matlab.log"
             entry = source / "campaign_v2"
             runner = entry / "hwc_run.m"
+            simulator_dir = root / "code" / "development" / "case2" / "rlc"
+            simulator = simulator_dir / "case2_rlc_simulate.m"
             command = (f"addpath({quote(entry)},'-begin');"
+                       f"addpath({quote(simulator_dir)},'-begin');"
                        f"assert(strcmpi(which('hwc_run'),{quote(runner)}),'Entry point shadowed');"
+                       f"assert(strcmpi(which('case2_rlc_simulate'),{quote(simulator)}),"
+                       f"'Frozen V2 simulator was shadowed');"
                        f"Simulink.fileGenControl('set','CacheFolder',{quote(root / 'runtime' / 'cache')},"
                        f"'CodeGenFolder',{quote(root / 'runtime' / 'codegen')},'createDir',true);"
                        f"hwc_run({quote(root)},Inf,'','',{quote(manifest)});")
@@ -335,6 +343,9 @@ def main():
             manifest = read(batch / "batch.json")
             if manifest["production_identity"] != digest(production / "results" / "identity.json"):
                 raise ValueError("Production identity changed")
+            frozen = production / "code" / "development" / "case2" / "rlc" / "case2_rlc_simulate.m"
+            if manifest.get("simulator_sha256") != digest(frozen):
+                raise ValueError("Frozen V2 simulator changed since this batch began")
             allocations = manifest["allocations"]
         else:
             states = select_states(production, args.max_candidates, args.start_at)
@@ -348,6 +359,7 @@ def main():
             batch.mkdir(parents=True)
             manifest = dict(schema="hwc_parallel_batch_v1", allocations=allocations,
                             production_identity=digest(production / "results" / "identity.json"),
+                            simulator_sha256=digest(production / "code" / "development" / "case2" / "rlc" / "case2_rlc_simulate.m"),
                             status="RUNNING", isolated=args.stage_only)
             atomic_json(batch / "batch.json", manifest)
         print(f"Batch: {batch}; allocations: {allocations}", flush=True)
