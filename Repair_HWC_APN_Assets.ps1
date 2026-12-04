@@ -42,13 +42,38 @@ try {
     if ($archiveHash -ne '853cbaff746c132d2f0a46b7ef9857214359e38b9542fd569d3644d562f78d12') {
         throw "Official R2023b archive checksum mismatch: $archiveHash"
     }
-    $stage = Join-Path $downloadDir 'mathworks_apn_R2023b'
-    Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
-    $source = Join-Path $stage 'Simscape-Aircraft-Power-Network-23.2.3.5'
+    # Extract only inputs; the upstream project archive has many unrelated files
+    # whose nested paths can exceed legacy Windows PowerShell path limits.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $stage = Join-Path $downloadDir 'mathworks_apn_R2023b_inputs'
+    $source = $stage
+    $prefix = 'Simscape-Aircraft-Power-Network-23.2.3.5/'
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        $entries = @($zip.Entries | Where-Object {
+            $_.FullName.StartsWith($prefix, [System.StringComparison]::Ordinal) -and
+            ($_.FullName.EndsWith('.mat', [System.StringComparison]::OrdinalIgnoreCase) -or
+             $_.FullName.EndsWith('.ssc', [System.StringComparison]::OrdinalIgnoreCase))
+        })
+        if ($entries.Count -ne 24) {
+            throw "Expected 24 upstream MAT/SSC files; found $($entries.Count)."
+        }
+        foreach ($entry in $entries) {
+            $relative = $entry.FullName.Substring($prefix.Length).Replace('/', '\')
+            if ($relative.Contains('..') -or [System.IO.Path]::IsPathRooted($relative)) {
+                throw "Unsafe path in upstream archive: $relative"
+            }
+            $extracted = Join-Path $source $relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $extracted) -Force | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $extracted, $true)
+        }
+    } finally {
+        $zip.Dispose()
+    }
     $files = @(Get-ChildItem -LiteralPath $source -Recurse -File | Where-Object {
         $_.Extension -in @('.mat', '.ssc')
     })
-    if ($files.Count -ne 24) { throw "Expected 24 upstream MAT/SSC files; found $($files.Count)." }
+    if ($files.Count -ne 24) { throw "Extracted inputs are incomplete: $($files.Count)/24." }
     foreach ($required in @('Scripts_Data\com_bus.mat', 'Scripts_Data\FC_Data\FC01_All_On.mat',
                            'Libraries\Battery\+LeadAcidBattery\C1.ssc')) {
         if (-not (Test-Path -LiteralPath (Join-Path $source $required))) {
