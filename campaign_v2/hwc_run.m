@@ -1,7 +1,8 @@
-function hwc_run(base,maxCandidates,rankPlanPath,rankCheckPath)
+function hwc_run(base,maxCandidates,rankPlanPath,rankCheckPath,benchmarkIdsPath)
 % Independent v2 campaign under D:\HWC\v2; original Pilot is immutable.
 if nargin<2,maxCandidates=Inf;end
 ranked=nargin==4;
+benchmark=nargin==5;
 base=char(java.io.File(base).getCanonicalPath());code=fullfile(base,'code');
 addpath(fullfile(code,'campaign'));
 addpath(fullfile(code,'development','case2','rlc'));
@@ -36,7 +37,14 @@ end
 old=jsondecode(fileread(fullfile(code,'data','old_confirmed_24.json')));
 assert(numel(old)==24 && all(strcmp({old.tier},'confirmed')));
 indices=1:numel(pool.candidates);
-if ranked
+if benchmark
+    assert(isfile(fullfile(base,'benchmark.marker')), ...
+        'Benchmark candidate selection requires an isolated worker.');
+    chosen=cellstr(string(jsondecode(fileread(benchmarkIdsPath))));
+    [found,indices]=ismember(chosen,{pool.candidates.id});
+    assert(~isempty(chosen) && all(found) && numel(unique(indices))==numel(indices) ...
+        && ~any(strcmp(chosen,'N0001')), 'Invalid benchmark candidate selection.');
+elseif ranked
     plan=jsondecode(fileread(rankPlanPath));
     assert(strcmp(plan.schema,'hwc_v2_restoration_schedule_v1'));
     [found,indices]=ismember(cellstr(string(plan.candidate_ids)),{pool.candidates.id});
@@ -46,7 +54,7 @@ end
 guard=case2_rlc_context(code,fullfile(base,'runtime')); %#ok<NASGU>
 try
 attempts=0;sessionStart=tic;outcomes=fullfile(base,'results','outcomes');
-limit=min(numel(pool.candidates),maxCandidates);
+limit=min(numel(indices),maxCandidates);
 k=0;
 while k<limit
     k=k+1;
@@ -58,7 +66,7 @@ while k<limit
         accepted=accepted+(strcmp(row.status,'confirmed') && ...
             ~any(strcmp(row.state_id,excluded)));
     end
-    if accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
+    if ~benchmark && accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
         if ~ranked || rank_pass(base,rankPlanPath,rankCheckPath),break;end
         pending=indices(k:limit);
         test=strcmp({pool.candidates(pending).cohort},'test');
@@ -80,7 +88,7 @@ while k<limit
         progress(base,k,numel(pool.candidates),accepted,attempts,'BLOCKED',candidate.id);
         rethrow(err);
     end
-    if k==1
+    if k==1 && ~benchmark
         assert(strcmp(candidate.id,'N0001'),'Pilot reference candidate changed.');
         priorPath=fullfile(fileparts(base),'results','outcomes','N0001.json');
         assert(isfile(priorPath),'Original N0001 outcome missing: %s',priorPath);
@@ -134,7 +142,10 @@ for j=1:numel(done)
     accepted=accepted+(strcmp(row.status,'confirmed') && ...
         ~any(strcmp(row.state_id,excluded)));
 end
-if accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
+if benchmark
+    assert(numel(done)==numel(indices),'An assigned benchmark candidate did not finish.');
+    status='BENCHMARK_COMPLETE';
+elseif accepted>=protocol.goal_new && balance_pass(outcomes,excluded)
     if ranked && ~rank_pass(base,rankPlanPath,rankCheckPath)
         status='Y_TARGET_MET_TEST_RANK_TARGET_PENDING';
     else
@@ -293,16 +304,25 @@ for attempt=1:c.maximum_attempts_per_job
         pr=c.observation;
         if strcmp(kind,'supply'),pr.Tstop=c.supply.Tstop;pr.supply=c.supply;end
         fprintf('[%s] %s, lambda %.6f, Ts %.3g us\n',kind,s.id,lambda,c.observation.Ts(step)*1e6);
+        clock=tic;
         record=case2_rlc_simulate(model,s.parameters,pr,c.observation.Ts(step),kind,lambda);
+        simulateAndCollect=toc(clock);
+        clock=tic;
         record.state_id=s.id;record.job_id=name(1:end-4);record.step_index=step;
         if strcmp(kind,'supply')
             record.supply_outcome=case2_rlc_supply_outcome(record,s.parameters,c.supply,lambda);
             record.label_metrics=hwc_classify(record,c.supply,c.envelope);
         end
+        classifySeconds=toc(clock);
         tmp=[tempname(fullfile(base,'runtime')) '.mat'];
         % Each single record is below the 2 GB v7 limit. v7 can be read by
         % the exact Python feature extractor used for the old graph dataset.
+        clock=tic;
         save(tmp,'record','-v7');movefile(tmp,path,'f');created=created+1;
+        writeSeconds=toc(clock);
+        fprintf('[timing] %s: sim_s=%.3f setup_collect_s=%.3f classify_s=%.3f mat_write_s=%.3f\n', ...
+            name,record.simulation_seconds,simulateAndCollect-record.simulation_seconds, ...
+            classifySeconds,writeSeconds);
         fprintf('[saved] %s; usable=%d; %s\n',path,record.usable,record.status);
     end
     if record.usable,return;end

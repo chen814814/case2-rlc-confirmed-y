@@ -102,3 +102,26 @@ unsupported by the actual model or changes the result, the Pilot blocks.
 Each later candidate also runs full graph input qualification before its
 high-loading boundary scan; rejected inputs stop after the two observation
 MATs, avoiding a boundary run that could never yield a trainable graph.
+
+## One versus two MATLAB processes
+
+For a separate throughput benchmark, download this source into a fresh folder
+and run the following from that folder on the MATLAB server:
+
+```powershell
+& 'D:\HWC\python_v2_venv\Scripts\python.exe' '.\assemble_v2\parallel_benchmark.py' --base 'D:\HWC' --matlab 'E:\MATLAB2023\bin\matlab.exe'
+```
+
+The benchmark selects a test triple and its three one-component restoration
+controls, V0097, and one additional train single (five or six distinct states).
+It first times one MATLAB process, then two processes over those same states.
+Each worker receives a copy of the production code and frozen identity, and
+isolates its MAT records, MATLAB preferences and generated files. The production
+run can continue, although it shares CPU and memory with the benchmark.
+
+See `D:\HWC\benchmarks\parallel_*\benchmark.json` for throughput, waveform and
+feature comparison, and the triple's restoration ranking. An indeterminate
+triple is reported separately from a verified strict ranking. Logs time the
+`sim` call (including initialization), preparation and collection around it,
+classification, and MAT writes. The benchmark uses only fresh simulation
+results and does not merge them into production or launch the remaining queue.
