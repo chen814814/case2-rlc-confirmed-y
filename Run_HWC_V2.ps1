@@ -25,6 +25,11 @@ if (-not $PythonExe) {
 if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe)) {
     throw 'Python with numpy and scipy is required to verify the exact graph inputs before Run.'
 }
+$preflight = 'import sys,numpy,scipy; from scipy.integrate import cumulative_trapezoid; from scipy.signal import lsim; assert sys.version_info >= (3,11); print(sys.version.split()[0], numpy.__version__, scipy.__version__)'
+& $PythonExe -c $preflight
+if ($LASTEXITCODE -ne 0) {
+    throw "Python preflight failed before MATLAB simulation. Use Python 3.11+ with numpy and scipy; interpreter: $PythonExe"
+}
 $env:HWC_PYTHON_EXE = $PythonExe
 $assembly = Join-Path $v2 'code\assemble_v2\assemble.py'
 if (-not (Test-Path -LiteralPath $assembly)) { throw "Missing $assembly" }
