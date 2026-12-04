@@ -15,4 +15,7 @@ $modelHash = (Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash.ToLowerIn
 if ($modelHash -ne 'add124e6d36d097fa76973d5a0e62f3afea9ef509263435f548df5a151e1ae92') {
     throw 'Case2 model checksum mismatch after extraction.'
 }
+$repair = Join-Path $code 'Repair_HWC_APN_Assets.ps1'
+if (-not (Test-Path -LiteralPath $repair)) { throw 'Missing APN repair script; download the current public repository.' }
+& $repair -Base $Base
 Write-Host "Verified source model and private assets under $code"
