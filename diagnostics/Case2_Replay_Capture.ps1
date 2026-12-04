@@ -15,13 +15,17 @@ $hook2='clock=tic; so=sim(in); record.simulation_seconds=toc(clock);'
 foreach($h in @($hook1,$hook2)){
     if([regex]::Matches($original,[regex]::Escape($h)).Count -ne 1){throw "Frozen runner differs at: $h"}
 }
-$patched=$original.Replace($hook1,('case2_replay_ports(mdl);'+[Environment]::NewLine+$hook1))
+$captureSetup=@'
+set_param(mdl,'SaveFormat','Dataset','SaveState','on', ...
+    'StateSaveName','replay_xout','SignalLogging','on', ...
+    'SignalLoggingName','replay_logsout');
+case2_replay_ports(mdl);
+'@
+$patched=$original.Replace($hook1,($captureSetup+[Environment]::NewLine+$hook1))
 $captureHook=@'
-in=in.setModelParameter('SaveFormat','Dataset','SaveState','on', ...
-            'StateSaveName','replay_xout','SignalLogging','on','SignalLoggingName','replay_logsout');
-        clock=tic; so=sim(in); record.simulation_seconds=toc(clock);
-        case2_replay_save(so,record,mdl,Ts);
-        record.status='diagnostic_capture_only'; return;
+clock=tic; so=sim(in); record.simulation_seconds=toc(clock);
+case2_replay_save(so,record,mdl,Ts);
+record.status='diagnostic_capture_only'; return;
 '@
 $patched=$patched.Replace($hook2,$captureHook)
 [IO.File]::WriteAllText($sim,$patched,[Text.UTF8Encoding]::new($false))
@@ -166,8 +170,10 @@ try{
     $env:TMPDIR=$env:TEMP
     $env:MATLAB_PREFDIR="$out\runtime\prefs"
     Write-Host "Replay output: $out"
-    $argsList=@('-batch','"case2_replay_main"')
-    $proc=Start-Process -FilePath $MatlabExe -ArgumentList $argsList -WorkingDirectory $out -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$out\replay.log" -RedirectStandardError "$out\replay.stderr.log"
+    # MATLAB's default CacheFolder follows its initial working directory.
+    # Start from the cloned code directory, a sibling of runtime\temp.
+    $argsList=@('-batch','"addpath(''..'');case2_replay_main"')
+    $proc=Start-Process -FilePath $MatlabExe -ArgumentList $argsList -WorkingDirectory "$out\code" -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$out\replay.log" -RedirectStandardError "$out\replay.stderr.log"
 }finally{
     foreach($key in $names){[Environment]::SetEnvironmentVariable($key,$prior[$key],'Process')}
 }
