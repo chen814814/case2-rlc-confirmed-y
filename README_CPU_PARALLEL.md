@@ -115,6 +115,42 @@ batch for audit; its MATs stay separate. Do not try to delete or replace the
 serial outcome. Throughput measurements taken while serial jobs are active
 measure a contested machine and should not be compared to an idle baseline.
 
+## Adding verified, distant states while serial MATLAB stays running
+
+`live_merge.py` provides a read-only preflight by default and a guarded
+`--commit` step. It requires a completed isolated batch and a ranked plan that
+matches the serial cursor in `progress.json`. Every staged confirmed state must
+be at least 80 scheduled positions ahead, with no existing production outcome
+or raw MAT. It reruns the exact graph/X and 10/5-us endpoint checks before
+publication. It writes new state-specific files and outcomes atomically; the
+serial campaign notices these outcomes on its next iteration and skips them
+when its cursor reaches them. Its label CSVs refresh after its next candidate.
+
+```powershell
+$batch = 'D:\HWC\parallel_campaign\20261204_195741_820046'
+& $py "$source\live_merge.py" --base D:\HWC --batch $batch
+# Only after reviewing the preflight output:
+& $py "$source\live_merge.py" --base D:\HWC --batch $batch --commit
+```
+
+For continuing two-worker batches, the script can select from the active
+ranked queue at least 120 positions after the serial cursor. First run a small
+batch; up to 32 candidates per invocation are supported. A new batch skips
+IDs reserved by unfinished earlier parallel batches:
+
+```powershell
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only `
+    --start-ahead 120 --workers 2 --max-candidates 8 --plan-only
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only `
+    --start-ahead 120 --workers 2 --max-candidates 8
+```
+
+The existing serial process cannot see a state *while* a parallel worker is
+still calculating it. The large cursor gap and pre-merge checks limit overlap;
+they cannot guarantee zero wasted calculations if serial unexpectedly reaches
+those IDs before the parallel batch completes. For a strict zero-overlap
+scheduler, the serial campaign must be restarted with shared candidate claims.
+
 ### Validation boundaries
 
 - Static Python syntax and mocked batch/merge tests can be run off the server.
