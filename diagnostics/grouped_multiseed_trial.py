@@ -54,6 +54,102 @@ def summary_stats(values):
                 min=float(values.min()), max=float(values.max()))
 
 
+def group_split_8_1_1(states, outcomes, y, split_seed):
+    """Assign connected observed repair families as units, near 80/10/10."""
+    parent = {s: s for s in states}
+
+    def find(s):
+        while parent[s] != s:
+            parent[s] = parent[parent[s]]
+            s = parent[s]
+        return s
+
+    def factor_key(factors):
+        return tuple(sorted(factors.items()))
+
+    indexed = {}
+    for row in outcomes.values():
+        key = factor_key(row['factors'])
+        if key in indexed:
+            raise ValueError('Ambiguous factor state in verified outcomes')
+        indexed[key] = row
+    for row in outcomes.values():
+        if len(row['factors']) < 2:
+            continue
+        for part in row['factors']:
+            key = factor_key({k: v for k, v in row['factors'].items() if k != part})
+            child = indexed.get(key)
+            if child is not None:
+                parent[find(row['state_id'])] = find(child['state_id'])
+    components = {}
+    for state in states:
+        components.setdefault(find(state), []).append(state)
+    groups = list(components.values())
+    n = len(states)
+    target = round(n / 10)
+    cap = target + 3
+    if max(map(len, groups)) > n - 2 * (target - 3):
+        raise ValueError('Largest restoration component leaves too few samples for validation/test: '
+                         + str(sorted(map(len, groups), reverse=True)[:12]))
+    ix = {s: i for i, s in enumerate(states)}
+    # Development-only stratification: Y labels were already viewed in prior trial.
+    bins = np.searchsorted(np.quantile(y, [.25, .5, .75]), y, side='right')
+    strata = [str(bins[i]) + '_' +
+              ('old' if states[i].startswith('OLD_') else
+               str(len(outcomes[states[i]]['factors']))) for i in range(n)]
+    overall = Counter(strata)
+    best = None
+    for trial in range(24):
+        rng = np.random.default_rng(split_seed + trial)
+        order = rng.permutation(len(groups))
+        # Only retain one seeded path for each pair of validation/test sizes.
+        dp = {(0, 0): ()}
+        for position, gi in enumerate(order):
+            size = len(groups[gi])
+            nxt = {}
+            entries = list(dp.items())
+            rng.shuffle(entries)
+            for (v, te), choices in entries:
+                labels = list(('train', 'val', 'test'))
+                rng.shuffle(labels)
+                for label in labels:
+                    nv = v + (size if label == 'val' else 0)
+                    nt = te + (size if label == 'test' else 0)
+                    if nv <= cap and nt <= cap and (nv, nt) not in nxt:
+                        nxt[(nv, nt)] = choices + ((gi, label),)
+            dp = nxt
+        options = [(abs(v - target) + abs(te - target), v, te, choices)
+                   for (v, te), choices in dp.items()
+                   if v >= target - 3 and te >= target - 3]
+        if not options:
+            continue
+        distance = min(x[0] for x in options)
+        for _, v, te, choices in options:
+            if abs(v - target) + abs(te - target) != distance:
+                continue
+            result = {s: label for gi, label in choices for s in groups[gi]}
+            counts = Counter(result.values())
+            imbalance = 0.
+            for label, count in (('val', v), ('test', te)):
+                actual = Counter(strata[ix[s]] for s, value in result.items()
+                                 if value == label)
+                imbalance += sum(abs(actual[k] - count * overall[k] / n)
+                                 for k in overall)
+            score = distance * 1000 + imbalance
+            if best is None or score < best[0]:
+                best = (score, result, counts)
+    if best is None:
+        raise ValueError('No near-8:1:1 partition keeps observed repair components intact; '
+                         'component sizes=' + str(sorted(map(len, groups), reverse=True)[:20]))
+    labels = [best[1][s] for s in states]
+    info = dict(target_approximately=dict(train=n-2*target, val=target, test=target),
+                achieved=dict(best[2]), components=len(groups),
+                largest_components=sorted(map(len, groups), reverse=True)[:12],
+                split_seed=split_seed, stratification='old/new cardinality and Y quartiles; '
+                'development only, because earlier test labels were viewed')
+    return labels, info
+
+
 def run(args):
     import torch
 
@@ -73,26 +169,40 @@ def run(args):
     states = list(map(str, data['state_id']))
     if len(states) != manifest['sample_count'] or len(set(states)) != len(states):
         raise ValueError('Snapshot sample identities differ')
-    labels = list(map(str, data['partition']))
+    original_labels = list(map(str, data['partition']))
+    labels = original_labels.copy()
     if set(labels) != {'train', 'val', 'test'} or any(x != 'confirmed' for x in data['label_tier']):
         raise ValueError('Frozen partitions or label tier differ')
     assignment = dict(zip(states, labels))
     outcomes = verified_outcomes(args.base, manifest, states)
     if any(assignment[k] != v['cohort'] for k, v in outcomes.items()):
         raise ValueError('Outcome original cohort differs from frozen graph split')
+    split_info = dict(mode='original_frozen', original_partitions=dict(Counter(labels)))
+    if args.split_mode == 'group_8_1_1':
+        labels, new_info = group_split_8_1_1(states, outcomes,
+                                             np.asarray(data['Y_midpoint'], dtype=float),
+                                             args.split_seed)
+        assignment = dict(zip(states, labels))
+        split_info = dict(mode='group_8_1_1', original_partitions=dict(Counter(original_labels)),
+                          **new_info)
     links = verify_repair_groups(outcomes, assignment)
+    for outcome in outcomes.values():
+        outcome['cohort'] = assignment[outcome['state_id']]
     truth = t.restored_truth(list(outcomes.values()))
     train, val, test = (np.flatnonzero(np.asarray(labels) == k)
                         for k in ('train', 'val', 'test'))
     args.output.mkdir(parents=True)
     torch.set_num_threads(args.threads)
+    data['partition'] = np.asarray(labels)
     norm, scalers = t.normalized(data, train)
     np.savez_compressed(args.output / 'normalization.npz', **scalers)
     t.write_json(args.output / 'split_audit.json',
                  dict(source_snapshot=str(path), source_sha256=manifest['snapshot_sha256'],
                       partitions=dict(Counter(labels)), repair_relation_audit=links,
+                      split=split_info,
                       seed_list=[args.first_seed + i for i in range(args.repeats)],
-                      scope='Original split unchanged. Test was previously viewed.'))
+                      scope='Independent development copy. Original snapshot unchanged. '
+                            'Test labels were previously viewed.'))
     baselines = {}
     for kind, (pred, info) in t.baselines(data, train, val).items():
         baselines[kind] = dict(test=t.evaluate(data['Y_midpoint'][test],
@@ -164,6 +274,7 @@ def run(args):
     report = dict(schema='case2_grouped_multiseed_trial_v1',
                   source_snapshot_sha256=manifest['snapshot_sha256'],
                   partitions=dict(Counter(labels)), group_check=links,
+                  split=split_info,
                   repeats=args.repeats, seeds=[args.first_seed + i for i in range(args.repeats)],
                   networks=stats, paired_comparisons=comparisons,
                   baselines=baselines, per_seed=network_rows,
@@ -192,6 +303,9 @@ if __name__ == '__main__':
     parser.add_argument('--snapshot', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--repeats', type=int, default=5)
+    parser.add_argument('--split-mode', choices=('original_frozen', 'group_8_1_1'),
+                        default='original_frozen')
+    parser.add_argument('--split-seed', type=int, default=20261205)
     parser.add_argument('--first-seed', type=int, default=42)
     parser.add_argument('--epochs', type=int, default=100)
     parser.add_argument('--patience', type=int, default=20)
