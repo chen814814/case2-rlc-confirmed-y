@@ -171,6 +171,27 @@ The reverse order may produce a triple-component state before its restoration
 controls. The final labels remain independently checked, but held-out
 restoration ranking becomes available only after all required controls finish.
 
+For the full tail-to-head run, omit `--end-position`. The bounded orchestrator
+below starts two CPU workers, takes 16 distinct candidates from the ranked
+queue tail, waits for both, audits every confirmed Y, records terminal rejected
+candidates without counting them as Y, then merges and repeats. The serial
+campaign keeps its existing forward queue. Existing production outcomes and
+active parallel allocations are skipped. The orchestrator stops on any failed
+batch, leaving it available for inspection and resume; it never silently
+advances past failed work.
+
+```powershell
+& $py "$source\reverse_campaign.py" --base D:\HWC `
+    --batches 10 --candidates-per-batch 16
+```
+
+This example handles at most 160 candidates over 10 batches. Run it again for
+another bounded set. The two worker processes are relaunched for each batch.
+As the two fronts converge, the 120-position selection buffer and 80-position
+live-merge check stop unsafe overlap. A running serial process cannot see a
+parallel state before it finishes, so strict zero duplicate *calculation*
+requires restarting serial with shared work claims.
+
 ### Validation boundaries
 
 - Static Python syntax and mocked batch/merge tests can be run off the server.
