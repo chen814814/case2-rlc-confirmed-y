@@ -151,6 +151,26 @@ they cannot guarantee zero wasted calculations if serial unexpectedly reaches
 those IDs before the parallel batch completes. For a strict zero-overlap
 scheduler, the serial campaign must be restarted with shared candidate claims.
 
+To make the two new workers move backward while the existing MATLAB worker
+moves forward, add `--reverse`. With `--end-position 360`, they start at rank
+position 360 and work toward the live serial cursor, keeping a 120-position
+buffer. This window prioritizes states near the 300-label goal; omit the end
+position to traverse all 1180 candidates from the very end. The two workers
+receive alternating distinct IDs, and later batches skip earlier allocations.
+
+```powershell
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only `
+    --start-ahead 120 --reverse --end-position 360 `
+    --workers 2 --max-candidates 8 --plan-only
+& $py "$source\parallel_campaign.py" --base D:\HWC --stage-only `
+    --start-ahead 120 --reverse --end-position 360 `
+    --workers 2 --max-candidates 8
+```
+
+The reverse order may produce a triple-component state before its restoration
+controls. The final labels remain independently checked, but held-out
+restoration ranking becomes available only after all required controls finish.
+
 ### Validation boundaries
 
 - Static Python syntax and mocked batch/merge tests can be run off the server.
