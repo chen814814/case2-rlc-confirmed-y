@@ -91,7 +91,7 @@ def prerequisites(base, source, report, require_benchmark=True):
     return production
 
 
-def select_states(production, maximum, start_at=None):
+def select_states(production, maximum, start_at=None, start_ahead=None):
     pool = read(production / "code" / "data" / "candidates.json")
     if pool.get("schema") != "hwc_candidate_pool_v2":
         raise ValueError("Unexpected candidate schema")
@@ -102,6 +102,12 @@ def select_states(production, maximum, start_at=None):
         if manifest.get("status") in ("RUNNING", "WORKERS_DONE"):
             reserved.update(state for group in manifest.get("allocations", []) for state in group)
     candidates = pool["candidates"]
+    if start_ahead is not None:
+        from live_merge import current_schedule
+
+        progress, (_, order) = current_schedule(production)
+        lookup = {row["id"]: row for row in candidates}
+        candidates = [lookup[state] for state in order[progress["candidate_index"] + start_ahead - 1:]]
     if start_at is not None:
         positions = [i for i, row in enumerate(candidates) if row["id"] == start_at]
         if not positions:
@@ -315,6 +321,8 @@ def main():
     parser.add_argument("--merge-only", action="store_true",
                         help="Merge a completed staged batch after serial production exits")
     parser.add_argument("--start-at", help="First candidate ID for a new isolated batch, e.g. V0500")
+    parser.add_argument("--start-ahead", type=int,
+                        help="Select unfinished states this many ranked positions after the live serial cursor")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Run on the Windows MATLAB server")
@@ -322,16 +330,19 @@ def main():
         parser.error("Choose 1 to 32 complete candidates per invocation")
     if args.stage_only and args.merge_only:
         parser.error("Choose either --stage-only or --merge-only")
+    if args.start_ahead is not None and (args.start_ahead < 120 or args.start_at):
+        parser.error("Use --start-ahead 120 or greater, without --start-at")
     if args.merge_only and not args.batch:
         parser.error("--merge-only requires --batch")
-    if args.stage_only and not args.batch and not args.start_at:
-        parser.error("New isolated batches require --start-at to avoid the live serial queue")
+    if args.stage_only and not args.batch and not (args.start_at or args.start_ahead):
+        parser.error("New isolated batches require --start-ahead 120 or --start-at")
     base = args.base.resolve()
     source = Path(__file__).resolve().parent
     production = prerequisites(base, source, args.benchmark_report,
                                require_benchmark=not args.stage_only)
     if args.plan_only:
-        print(json.dumps(dict(next_states=select_states(production, args.max_candidates, args.start_at),
+        print(json.dumps(dict(next_states=select_states(production, args.max_candidates,
+                                                        args.start_at, args.start_ahead),
                               workers=args.workers, logical_processors=os.cpu_count()), indent=2))
         return
     matlab = args.matlab.resolve(strict=True)
@@ -348,7 +359,7 @@ def main():
                 raise ValueError("Frozen V2 simulator changed since this batch began")
             allocations = manifest["allocations"]
         else:
-            states = select_states(production, args.max_candidates, args.start_at)
+            states = select_states(production, args.max_candidates, args.start_at, args.start_ahead)
             if not states:
                 print("No unfinished states in the candidate pool")
                 return
