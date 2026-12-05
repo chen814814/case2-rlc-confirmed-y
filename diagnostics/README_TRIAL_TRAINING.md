@@ -12,7 +12,7 @@
 
 ## 依赖
 
-需要 Python 3.10+、NumPy、SciPy、PyTorch CPU。先检查 `D:\HWC\python_v2_venv\Scripts\python.exe` 能否 `import numpy, scipy, torch`。若缺 PyTorch，建议在 `D:\HWC` 下单独建立试训虚拟环境并安装 `numpy scipy torch`，不要在正在执行正式仿真的 Python 环境中安装包。
+使用 Python 3.11、NumPy、SciPy、PyTorch CPU。先检查 `D:\HWC\python_v2_venv\Scripts\python.exe` 能否 `import numpy, scipy, torch`。若缺 PyTorch，建议在 `D:\HWC` 下单独建立试训虚拟环境并安装 `numpy scipy torch`，不要在正在执行正式仿真的 Python 环境中安装包。
 
 ## 输出
 
