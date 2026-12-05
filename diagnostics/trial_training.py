@@ -25,6 +25,36 @@ NETWORKS = ('Physical', 'Identity', 'MLP', 'NoMechanism')
 BASELINES = ('Mean', 'SmallVariablesRidge', 'UtilizationRidge', 'VoltageDropRidge')
 
 
+def restored_truth(outcomes):
+    """Derive held-out repair comparisons from confirmed children in the same split."""
+    def key(factors):
+        return tuple(sorted(factors.items()))
+
+    indexed = {(o['cohort'], key(o['factors'])): o for o in outcomes}
+    truth = []
+    for base in outcomes:
+        factors = base['factors']
+        if len(factors) < 2:
+            continue
+        children = {part: indexed.get((base['cohort'], key({k: v for k, v in factors.items()
+                                                           if k != part})))
+                    for part in factors}
+        if any(v is None for v in children.values()):
+            status, best = 'missing_confirmed_restoration_child', None
+        else:
+            winners = [part for part, child in children.items()
+                       if child['lambda_low'] > base['lambda_high'] and
+                       all(part == other or child['lambda_low'] > peer['lambda_high']
+                           for other, peer in children.items())]
+            status = 'strict_first' if len(winners) == 1 else 'overlapping_or_non_improving'
+            best = winners[0] if len(winners) == 1 else None
+        truth.append(dict(base=base['state_id'], cohort=base['cohort'],
+                          changed=list(factors), status=status, best=best,
+                          children={part: child['state_id'] if child else None
+                                    for part, child in children.items()}))
+    return truth
+
+
 def read_json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
 
@@ -47,7 +77,6 @@ def snapshot(base, out):
     code = root / 'code'
     sys.path.insert(0, str(code / 'assemble_v2'))
     from assemble import FEATURE_OPTIONS, new_sample
-    from ranking import restored_truth
     from rlc_features import graph_schema, QUANTITIES
 
     for name in ('identity.json', 'pilot_verified.json', 'pilot_graph_verified.json'):
