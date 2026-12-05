@@ -70,8 +70,57 @@ def strict_repair_truth(row, outcomes):
                           for part, child in children.items()})
 
 
+def unified_test_cases(outcomes, truth, data, test):
+    """Label single-fault identity and confirmed multifault best repair alike."""
+    ids = list(map(str, data['state_id']))
+    selected = {ids[i] for i in test}
+    index = {state: i for i, state in enumerate(ids)}
+    cases = []
+    for state in sorted(selected):
+        outcome = outcomes.get(state)
+        if (outcome is not None and len(outcome['factors']) == 1 and
+                np.all(data['virtual_mask'][index[state]])):
+            cases.append(dict(state_id=state, kind='single',
+                              best=next(iter(outcome['factors'])),
+                              label_basis='injected_fault_identity; benefit_not_measured'))
+    for row in truth:
+        if row['cohort'] != 'test' or row['status'] != 'strict_first':
+            continue
+        if (row['base'] in selected and
+                all(child in selected for child in row['children'].values()) and
+                np.all(data['virtual_mask'][index[row['base']]])):
+            cases.append(dict(state_id=row['base'], kind='multiple', best=row['best'],
+                              label_basis='strict_confirmed_restoration_first'))
+    return sorted(cases, key=lambda x: x['state_id'])
+
+
+def unified_repair_metrics(cases, virtual, data):
+    index = {str(s): i for i, s in enumerate(data['state_id'])}
+    details = []
+    for case in cases:
+        i = index[case['state_id']]
+        if not np.isfinite(virtual[i]).all():
+            raise ValueError('Nonfinite six-way repair prediction: ' + case['state_id'])
+        order = sorted(t.COMPONENTS, key=lambda part: (virtual[i, t.COMPONENTS.index(part)],
+                                                       part))
+        details.append(dict(state_id=case['state_id'], kind=case['kind'],
+                            actual_best=case['best'], predicted_best=order[0],
+                            actual_rank=order.index(case['best']) + 1,
+                            full_order=order))
+    by_kind = {}
+    for kind in ('single', 'multiple'):
+        subset = [row for row in details if row['kind'] == kind]
+        by_kind[kind] = dict(n=len(subset),
+                             top1_accuracy=(sum(row['actual_rank'] == 1 for row in subset)
+                                            / len(subset) if subset else None))
+    return dict(status='PRELIMINARY_UNIFIED_SIX_WAY', evaluable_test_groups=len(details),
+                top1_accuracy=(sum(row['actual_rank'] == 1 for row in details) / len(details)
+                               if details else None),
+                by_kind=by_kind, groups=details)
+
+
 def group_split_8_1_1(states, outcomes, y, split_seed, virtual_mask=None,
-                      prioritize_repair=False):
+                      prioritize_repair=False, require_all_six=False):
     """Assign connected observed repair families as units, near 80/10/10."""
     parent = {s: s for s in states}
 
@@ -119,8 +168,10 @@ def group_split_8_1_1(states, outcomes, y, split_seed, virtual_mask=None,
             if item['status'] != 'strict_first':
                 continue
             i = ix[item['base']]
-            if all(bool(virtual_mask[i, t.COMPONENTS.index(part)])
-                   for part in item['changed']):
+            available = (np.all(virtual_mask[i]) if require_all_six else
+                         all(bool(virtual_mask[i, t.COMPONENTS.index(part)])
+                             for part in item['changed']))
+            if available:
                 root = find(item['base'])
                 eligible[root] += 1
                 eligible_triples[root] += int(len(item['changed']) == 3)
@@ -233,12 +284,13 @@ def run(args):
     if any(assignment[k] != v['cohort'] for k, v in outcomes.items()):
         raise ValueError('Outcome original cohort differs from frozen graph split')
     split_info = dict(mode='original_frozen', original_partitions=dict(Counter(labels)))
-    if args.split_mode in ('group_8_1_1', 'repair_8_1_1'):
-        prioritize = args.split_mode == 'repair_8_1_1'
+    if args.split_mode in ('group_8_1_1', 'repair_8_1_1', 'unified_8_1_1'):
+        prioritize = args.split_mode in ('repair_8_1_1', 'unified_8_1_1')
         labels, new_info = group_split_8_1_1(states, outcomes,
                                              np.asarray(data['Y_midpoint'], dtype=float),
                                              args.split_seed, data['virtual_mask'],
-                                             prioritize_repair=prioritize)
+                                             prioritize_repair=prioritize,
+                                             require_all_six=args.split_mode == 'unified_8_1_1')
         assignment = dict(zip(states, labels))
         split_info = dict(mode=args.split_mode, original_partitions=dict(Counter(original_labels)),
                           **new_info)
@@ -246,13 +298,19 @@ def run(args):
     for outcome in outcomes.values():
         outcome['cohort'] = assignment[outcome['state_id']]
     truth = t.restored_truth(list(outcomes.values()))
-    if args.split_mode == 'repair_8_1_1':
+    if args.split_mode in ('repair_8_1_1', 'unified_8_1_1'):
         actual_strict = sum(row['cohort'] == 'test' and row['status'] == 'strict_first'
                             for row in truth)
         if actual_strict < split_info['eligible_strict_test_groups_selected']:
             raise ValueError('Repair group selection and truth reconstruction disagree')
     train, val, test = (np.flatnonzero(np.asarray(labels) == k)
                         for k in ('train', 'val', 'test'))
+    cases = unified_test_cases(outcomes, truth, data, test)
+    if args.split_mode == 'unified_8_1_1':
+        counts = Counter(case['kind'] for case in cases)
+        if counts['single'] < 1 or counts['multiple'] < 1:
+            raise ValueError('Six-way test requires single and multiple fault cases: '
+                             + str(dict(counts)))
     args.output.mkdir(parents=True)
     torch.set_num_threads(args.threads)
     data['partition'] = np.asarray(labels)
@@ -265,6 +323,7 @@ def run(args):
                       seed_list=[args.first_seed + i for i in range(args.repeats)],
                       scope='Independent development copy. Original snapshot unchanged. '
                             'Test labels were previously viewed.'))
+    t.write_json(args.output / 'unified_test_cases.json', cases)
     baselines = {}
     for kind, (pred, info) in t.baselines(data, train, val).items():
         baselines[kind] = dict(test=t.evaluate(data['Y_midpoint'][test],
@@ -278,6 +337,7 @@ def run(args):
     physical_base = []
     strict_truth = {row['base']: row for row in truth
                     if row['cohort'] == 'test' and row['status'] == 'strict_first'}
+    case_truth = {row['state_id']: row for row in cases}
     for repeat in range(args.repeats):
         seed = args.first_seed + repeat
         seed_out = args.output / ('seed_' + str(seed))
@@ -292,9 +352,9 @@ def run(args):
                                                   args, seed_out)
             score = t.evaluate(data['Y_midpoint'][test], data['Y_lower'][test],
                                data['Y_upper'][test], pred[test])
-            rank = t.repair_metrics(truth, data, virtual, test)
-            if (args.split_mode == 'repair_8_1_1' and
-                    rank['evaluable_test_groups'] <
+            rank = unified_repair_metrics(cases, virtual, data)
+            if (args.split_mode in ('repair_8_1_1', 'unified_8_1_1') and
+                    rank['by_kind']['multiple']['n'] <
                     split_info['eligible_strict_test_groups_selected']):
                 raise ValueError('Test repair group lost virtual inputs during prediction')
             network_rows.append(dict(seed=seed, model=kind, test=score,
@@ -318,7 +378,9 @@ def run(args):
                                               estimated_improvement=(float(pred[i]-virtual[i, j])
                                                                      if j in ranks else ''),
                                               actual_strict_best=(strict_truth[states[i]]['best']
-                                                                  if states[i] in strict_truth else '')))
+                                                                  if states[i] in strict_truth else ''),
+                                              actual_unified_best=(case_truth[states[i]]['best']
+                                                                   if states[i] in case_truth else '')))
         t.write_json(args.output / 'progress.json',
                      dict(completed_seeds=[args.first_seed + i for i in range(repeat + 1)]))
     with (args.output / 'test_predictions.csv').open('w', newline='', encoding='utf-8-sig') as f:
@@ -328,7 +390,9 @@ def run(args):
     with (args.output / 'seed_scores.csv').open('w', newline='', encoding='utf-8-sig') as f:
         writer = csv.DictWriter(f, fieldnames=['seed', 'model', 'test_MAE', 'test_RMSE',
                                                 'interval_MAE', 'best_epoch',
-                                                'repair_evaluable', 'repair_top1'])
+                                                'repair_evaluable', 'repair_top1',
+                                                'single_n', 'single_top1',
+                                                'multiple_n', 'multiple_top1'])
         writer.writeheader()
         for row in network_rows:
             writer.writerow(dict(seed=row['seed'], model=row['model'],
@@ -336,7 +400,11 @@ def run(args):
                                  interval_MAE=row['test']['interval_MAE'],
                                  best_epoch=row['training']['best_epoch'],
                                  repair_evaluable=row['repair']['evaluable_test_groups'],
-                                 repair_top1=row['repair']['top1_accuracy']))
+                                 repair_top1=row['repair']['top1_accuracy'],
+                                 single_n=row['repair']['by_kind']['single']['n'],
+                                 single_top1=row['repair']['by_kind']['single']['top1_accuracy'],
+                                 multiple_n=row['repair']['by_kind']['multiple']['n'],
+                                 multiple_top1=row['repair']['by_kind']['multiple']['top1_accuracy']))
     with (args.output / 'repair_orders.csv').open('w', newline='', encoding='utf-8-sig') as f:
         writer = csv.DictWriter(f, fieldnames=list(repair_orders[0]))
         writer.writeheader()
@@ -363,31 +431,38 @@ def run(args):
                                   estimated_improvement_mean=(base_mean - value['mean'])
                                   if value else '',
                                   actual_strict_best=(strict_truth[states[i]]['best']
-                                                      if states[i] in strict_truth else '')))
+                                                      if states[i] in strict_truth else ''),
+                                  actual_unified_best=(case_truth[states[i]]['best']
+                                                       if states[i] in case_truth else '')))
     with (args.output / 'physical_consensus_repair_order.csv').open(
             'w', newline='', encoding='utf-8-sig') as f:
         writer = csv.DictWriter(f, fieldnames=list(consensus[0]))
         writer.writeheader()
         writer.writerows(consensus)
-    eligible_changed = []
-    eligible_all_six = []
-    for row in strict_truth.values():
-        ordered = consensus_by_state[row['base']]
-        changed = [name for name in ordered if name in row['changed']]
-        if len(changed) == len(row['changed']):
-            eligible_changed.append(changed[0] == row['best'])
-            if len(ordered) == len(t.COMPONENTS):
-                eligible_all_six.append(ordered[0] == row['best'])
-    consensus_score = dict(strict_test_groups=len(strict_truth),
-                           scorable_changed_groups=len(eligible_changed),
-                           changed_candidate_top1=(sum(eligible_changed)/len(eligible_changed)
-                                                   if eligible_changed else None),
-                           scorable_all_six_groups=len(eligible_all_six),
-                           all_six_top1=(sum(eligible_all_six)/len(eligible_all_six)
-                                         if eligible_all_six else None),
-                           note='Six-component order is a one-at-a-time virtual repair proposal. '
-                                'Changed-candidate score conditions on known faults. '
-                                'Unknown repairs are treated as no-ops only for all-six top1.')
+    consensus_details = []
+    for case in cases:
+        ordered = consensus_by_state[case['state_id']]
+        if len(ordered) != len(t.COMPONENTS):
+            raise ValueError('Six-way consensus lost a candidate: ' + case['state_id'])
+        consensus_details.append(dict(state_id=case['state_id'], kind=case['kind'],
+                                      actual_best=case['best'], predicted_best=ordered[0],
+                                      actual_rank=ordered.index(case['best']) + 1))
+    by_kind = {}
+    for kind in ('single', 'multiple'):
+        subset = [row for row in consensus_details if row['kind'] == kind]
+        by_kind[kind] = dict(n=len(subset),
+                             top1_correct=sum(row['actual_rank'] == 1 for row in subset),
+                             top1_accuracy=(sum(row['actual_rank'] == 1 for row in subset)
+                                            / len(subset) if subset else None))
+    consensus_score = dict(evaluable_test_cases=len(consensus_details),
+                           top1_correct=sum(row['actual_rank'] == 1 for row in consensus_details),
+                           top1_accuracy=(sum(row['actual_rank'] == 1
+                                              for row in consensus_details) /
+                                          len(consensus_details) if consensus_details else None),
+                           by_kind=by_kind, details=consensus_details,
+                           note='All six virtual one-at-a-time repairs are ranked without using '
+                                'the true changed set. Single-fault truth is injected identity, '
+                                'not measured improvement; multifault truth is confirmed first.')
     t.write_json(args.output / 'strict_test_repair_truth.json',
                  [strict_repair_truth(row, outcomes)
                   for row in truth if row['cohort'] == 'test' and row['status'] == 'strict_first'])
@@ -400,6 +475,14 @@ def run(args):
                            repair_top1=summary_stats([r['repair']['top1_accuracy'] for r in rows])
                            if all(r['repair']['top1_accuracy'] is not None for r in rows)
                            else None,
+                           repair_single_top1=summary_stats([
+                               r['repair']['by_kind']['single']['top1_accuracy'] for r in rows])
+                           if all(r['repair']['by_kind']['single']['top1_accuracy'] is not None
+                                  for r in rows) else None,
+                           repair_multiple_top1=summary_stats([
+                               r['repair']['by_kind']['multiple']['top1_accuracy'] for r in rows])
+                           if all(r['repair']['by_kind']['multiple']['top1_accuracy'] is not None
+                                  for r in rows) else None,
                            repair_evaluable=rows[0]['repair']['evaluable_test_groups'],
                            repair_status=rows[0]['repair']['status'])
     comparisons = {}
@@ -421,13 +504,16 @@ def run(args):
                   baselines=baselines, per_seed=network_rows,
                   physical_consensus_repair=consensus_score,
                   limitation='Original held-out test was viewed previously; trial only. '
-                             'Repair ranking has few strict test groups.')
+                             'Single-fault ranking uses injected fault identity; '
+                             'multifault ranking uses confirmed strict restoration first.')
     t.write_json(args.output / 'summary.json', report)
     compact = dict(partitions=report['partitions'], group_check=links,
                    network_test_MAE={kind: dict(mean=val['test_MAE']['mean'],
                                                 std=val['test_MAE']['std'],
                                                 repair_evaluable=val['repair_evaluable'],
-                                                repair_top1=val['repair_top1'])
+                                                repair_top1=val['repair_top1'],
+                                                single_top1=val['repair_single_top1'],
+                                                multiple_top1=val['repair_multiple_top1'])
                                      for kind, val in stats.items()},
                    paired_physical_wins={kind: dict(wins=val['physical_better_seeds'],
                                                     repeats=args.repeats,
@@ -435,7 +521,9 @@ def run(args):
                                          for kind, val in comparisons.items()},
                    baseline_test_MAE={kind: val['test']['MAE']
                                       for kind, val in baselines.items()},
-                   physical_consensus_repair=consensus_score)
+                   physical_consensus_repair={key: consensus_score[key] for key in
+                                              ('evaluable_test_cases', 'top1_correct',
+                                               'top1_accuracy', 'by_kind')})
     print(json.dumps(compact, indent=2), flush=True)
     print('Output:', args.output, flush=True)
 
@@ -447,7 +535,7 @@ if __name__ == '__main__':
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--repeats', type=int, default=5)
     parser.add_argument('--split-mode', choices=('original_frozen', 'group_8_1_1',
-                                                 'repair_8_1_1'),
+                                                 'repair_8_1_1', 'unified_8_1_1'),
                         default='original_frozen')
     parser.add_argument('--split-seed', type=int, default=20261205)
     parser.add_argument('--first-seed', type=int, default=42)
