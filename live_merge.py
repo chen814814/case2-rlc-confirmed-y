@@ -10,7 +10,8 @@ from pathlib import Path
 import sys
 
 from parallel_campaign import (atomic_json, digest, inspect_result, merge_batch,
-                               named_lock, prerequisites, read)
+                               named_lock, prerequisites, production_lock,
+                               read, refresh_labels)
 
 
 def current_schedule(production):
@@ -109,6 +110,11 @@ def main():
             return
         inspect_gap(production, states, args.min_gap)
         merged = merge_batch(allocations, roots, production, source)
+        try:
+            with production_lock():
+                refresh_labels(production)
+        except RuntimeError:
+            print("Serial MATLAB is active; it will refresh label CSVs after its next candidate", flush=True)
         # MATLAB's running serial campaign refreshes labels after its next candidate.
         manifest.update(status="MERGED", merged=merged, live_merge_audit=gap,
                         live_merge_findings=findings)
