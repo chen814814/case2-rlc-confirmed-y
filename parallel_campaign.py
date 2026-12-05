@@ -247,7 +247,7 @@ def relocate(value, old, new):
 
 def merge_batch(allocations, roots, production, source):
     # Validate *every* candidate before writing a terminal outcome.
-    sys.path.insert(0, str(source / "assemble_v2"))
+    sys.path.insert(0, str(production / "code" / "assemble_v2"))
     from assemble import FEATURE_OPTIONS, new_sample
 
     protocol = read(production / "code" / "data" / "protocol.json")
