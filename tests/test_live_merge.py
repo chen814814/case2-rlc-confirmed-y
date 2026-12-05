@@ -23,6 +23,10 @@ class LiveMergeTests(unittest.TestCase):
             (root / "results/progress.json").write_text(json.dumps({
                 "candidate": "V0005", "candidate_index": 5}))
             self.assertEqual(select_states(root, 2, start_ahead=120), ["V0125", "V0126"])
+            self.assertEqual(select_states(root, 2, start_ahead=120, reverse=True),
+                             ["V0240", "V0239"])
+            self.assertEqual(select_states(root, 2, start_ahead=120, reverse=True,
+                                           end_position=200), ["V0200", "V0199"])
             self.assertEqual(inspect_gap(root, ["V0125"], 80)["gaps"], {"V0125": 120})
             with self.assertRaisesRegex(ValueError, "too close"):
                 inspect_gap(root, ["V0020"], 80)
