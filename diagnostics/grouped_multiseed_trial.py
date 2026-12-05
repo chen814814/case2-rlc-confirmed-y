@@ -54,7 +54,24 @@ def summary_stats(values):
                 min=float(values.min()), max=float(values.max()))
 
 
-def group_split_8_1_1(states, outcomes, y, split_seed):
+def strict_repair_truth(row, outcomes):
+    children = {part: outcomes[state] for part, state in row['children'].items()}
+    ordered = sorted(children, key=lambda part: -float(children[part]['lambda_low']))
+    complete_order = all(float(children[a]['lambda_low']) >
+                         float(children[b]['lambda_high'])
+                         for a, b in zip(ordered, ordered[1:]))
+    return dict(base=row['base'], changed=row['changed'], best=row['best'],
+                strict_total_order=ordered if complete_order else None,
+                order_status='strict_total_order' if complete_order else 'strict_best_only',
+                children={part: dict(state_id=child['state_id'],
+                                     Y=float(child['Y']),
+                                     lambda_low=float(child['lambda_low']),
+                                     lambda_high=float(child['lambda_high']))
+                          for part, child in children.items()})
+
+
+def group_split_8_1_1(states, outcomes, y, split_seed, virtual_mask=None,
+                      prioritize_repair=False):
     """Assign connected observed repair families as units, near 80/10/10."""
     parent = {s: s for s in states}
 
@@ -87,11 +104,30 @@ def group_split_8_1_1(states, outcomes, y, split_seed):
     groups = list(components.values())
     n = len(states)
     target = round(n / 10)
-    cap = target + 3
-    if max(map(len, groups)) > n - 2 * (target - 3):
+    allowance = 5 if prioritize_repair else 3
+    cap = target + allowance
+    if max(map(len, groups)) > n - 2 * (target - allowance):
         raise ValueError('Largest restoration component leaves too few samples for validation/test: '
                          + str(sorted(map(len, groups), reverse=True)[:12]))
     ix = {s: i for i, s in enumerate(states)}
+    eligible = Counter()
+    eligible_triples = Counter()
+    if prioritize_repair:
+        if virtual_mask is None or np.asarray(virtual_mask).shape != (n, len(t.COMPONENTS)):
+            raise ValueError('Missing complete six-candidate virtual-input mask')
+        for item in t.restored_truth(list(outcomes.values())):
+            if item['status'] != 'strict_first':
+                continue
+            i = ix[item['base']]
+            if all(bool(virtual_mask[i, t.COMPONENTS.index(part)])
+                   for part in item['changed']):
+                root = find(item['base'])
+                eligible[root] += 1
+                eligible_triples[root] += int(len(item['changed']) == 3)
+        if not eligible:
+            raise ValueError('No confirmed strict repair groups have usable virtual inputs')
+    reward = {gi: (eligible[find(group[0])], eligible_triples[find(group[0])])
+              for gi, group in enumerate(groups)}
     # Development-only stratification: Y labels were already viewed in prior trial.
     bins = np.searchsorted(np.quantile(y, [.25, .5, .75]), y, side='right')
     strata = [str(bins[i]) + '_' +
@@ -103,30 +139,35 @@ def group_split_8_1_1(states, outcomes, y, split_seed):
         rng = np.random.default_rng(split_seed + trial)
         order = rng.permutation(len(groups))
         # Only retain one seeded path for each pair of validation/test sizes.
-        dp = {(0, 0): ()}
+        dp = {(0, 0): (0, 0, ())}
         for position, gi in enumerate(order):
             size = len(groups[gi])
             nxt = {}
             entries = list(dp.items())
             rng.shuffle(entries)
-            for (v, te), choices in entries:
+            for (v, te), (score_groups, score_triples, choices) in entries:
                 labels = list(('train', 'val', 'test'))
                 rng.shuffle(labels)
                 for label in labels:
                     nv = v + (size if label == 'val' else 0)
                     nt = te + (size if label == 'test' else 0)
-                    if nv <= cap and nt <= cap and (nv, nt) not in nxt:
-                        nxt[(nv, nt)] = choices + ((gi, label),)
+                    if nv <= cap and nt <= cap:
+                        gain, gain_triples = reward[gi] if label == 'test' else (0, 0)
+                        candidate = (score_groups + gain, score_triples + gain_triples,
+                                     choices + ((gi, label),))
+                        previous = nxt.get((nv, nt))
+                        if previous is None or candidate[:2] > previous[:2]:
+                            nxt[(nv, nt)] = candidate
             dp = nxt
-        options = [(abs(v - target) + abs(te - target), v, te, choices)
-                   for (v, te), choices in dp.items()
-                   if v >= target - 3 and te >= target - 3]
+        options = [(abs(v - target) + abs(te - target), v, te, value)
+                   for (v, te), value in dp.items()
+                   if v >= target - allowance and te >= target - allowance]
         if not options:
             continue
-        distance = min(x[0] for x in options)
-        for _, v, te, choices in options:
-            if abs(v - target) + abs(te - target) != distance:
-                continue
+        if not prioritize_repair:
+            distance = min(x[0] for x in options)
+            options = [x for x in options if x[0] == distance]
+        for distance, v, te, (score_groups, score_triples, choices) in options:
             result = {s: label for gi, label in choices for s in groups[gi]}
             counts = Counter(result.values())
             imbalance = 0.
@@ -135,9 +176,14 @@ def group_split_8_1_1(states, outcomes, y, split_seed):
                                  if value == label)
                 imbalance += sum(abs(actual[k] - count * overall[k] / n)
                                  for k in overall)
-            score = distance * 1000 + imbalance
-            if best is None or score < best[0]:
-                best = (score, result, counts)
+            if prioritize_repair:
+                rank = (score_groups, score_triples, -distance, -imbalance)
+                if best is None or rank > best[0]:
+                    best = (rank, result, counts)
+            else:
+                score = distance * 1000 + imbalance
+                if best is None or score < best[0]:
+                    best = (score, result, counts)
     if best is None:
         raise ValueError('No near-8:1:1 partition keeps observed repair components intact; '
                          'component sizes=' + str(sorted(map(len, groups), reverse=True)[:20]))
@@ -147,6 +193,15 @@ def group_split_8_1_1(states, outcomes, y, split_seed):
                 largest_components=sorted(map(len, groups), reverse=True)[:12],
                 split_seed=split_seed, stratification='old/new cardinality and Y quartiles; '
                 'development only, because earlier test labels were viewed')
+    if prioritize_repair:
+        info['eligible_strict_groups_in_snapshot'] = int(sum(eligible.values()))
+        info['eligible_strict_test_groups_selected'] = int(sum(
+            eligible[find(group[0])] for group in groups
+            if best[1][group[0]] == 'test'))
+        info['test_group_selection'] = 'maximize complete strict repair groups, then triples, '
+        info['test_group_selection'] += 'then closeness to 8:1:1 and feature balance'
+        if info['eligible_strict_test_groups_selected'] < 1:
+            raise ValueError('No scorable test repair group fits a near-8:1:1 connected split')
     return labels, info
 
 
@@ -178,17 +233,24 @@ def run(args):
     if any(assignment[k] != v['cohort'] for k, v in outcomes.items()):
         raise ValueError('Outcome original cohort differs from frozen graph split')
     split_info = dict(mode='original_frozen', original_partitions=dict(Counter(labels)))
-    if args.split_mode == 'group_8_1_1':
+    if args.split_mode in ('group_8_1_1', 'repair_8_1_1'):
+        prioritize = args.split_mode == 'repair_8_1_1'
         labels, new_info = group_split_8_1_1(states, outcomes,
                                              np.asarray(data['Y_midpoint'], dtype=float),
-                                             args.split_seed)
+                                             args.split_seed, data['virtual_mask'],
+                                             prioritize_repair=prioritize)
         assignment = dict(zip(states, labels))
-        split_info = dict(mode='group_8_1_1', original_partitions=dict(Counter(original_labels)),
+        split_info = dict(mode=args.split_mode, original_partitions=dict(Counter(original_labels)),
                           **new_info)
     links = verify_repair_groups(outcomes, assignment)
     for outcome in outcomes.values():
         outcome['cohort'] = assignment[outcome['state_id']]
     truth = t.restored_truth(list(outcomes.values()))
+    if args.split_mode == 'repair_8_1_1':
+        actual_strict = sum(row['cohort'] == 'test' and row['status'] == 'strict_first'
+                            for row in truth)
+        if actual_strict < split_info['eligible_strict_test_groups_selected']:
+            raise ValueError('Repair group selection and truth reconstruction disagree')
     train, val, test = (np.flatnonzero(np.asarray(labels) == k)
                         for k in ('train', 'val', 'test'))
     args.output.mkdir(parents=True)
@@ -211,6 +273,11 @@ def run(args):
                                training=info)
     network_rows = []
     prediction_rows = []
+    repair_orders = []
+    physical_virtual = []
+    physical_base = []
+    strict_truth = {row['base']: row for row in truth
+                    if row['cohort'] == 'test' and row['status'] == 'strict_first'}
     for repeat in range(args.repeats):
         seed = args.first_seed + repeat
         seed_out = args.output / ('seed_' + str(seed))
@@ -226,12 +293,32 @@ def run(args):
             score = t.evaluate(data['Y_midpoint'][test], data['Y_lower'][test],
                                data['Y_upper'][test], pred[test])
             rank = t.repair_metrics(truth, data, virtual, test)
+            if (args.split_mode == 'repair_8_1_1' and
+                    rank['evaluable_test_groups'] <
+                    split_info['eligible_strict_test_groups_selected']):
+                raise ValueError('Test repair group lost virtual inputs during prediction')
             network_rows.append(dict(seed=seed, model=kind, test=score,
                                      training=info, repair=rank))
+            if kind == 'Physical':
+                physical_virtual.append(virtual.copy())
+                physical_base.append(pred.copy())
             for i in test:
                 prediction_rows.append(dict(seed=seed, model=kind, state_id=states[i],
                                             Y=float(data['Y_midpoint'][i]),
                                             prediction=float(pred[i])))
+                valid = [j for j in range(len(t.COMPONENTS))
+                         if bool(data['virtual_mask'][i, j]) and np.isfinite(virtual[i, j])]
+                ordered = sorted(valid, key=lambda j: (virtual[i, j], t.COMPONENTS[j]))
+                ranks = {j: position for position, j in enumerate(ordered, 1)}
+                for j, name in enumerate(t.COMPONENTS):
+                    repair_orders.append(dict(seed=seed, model=kind, state_id=states[i],
+                                              component=name, rank=ranks.get(j, ''),
+                                              predicted_repaired_Y=(float(virtual[i, j])
+                                                                    if j in ranks else ''),
+                                              estimated_improvement=(float(pred[i]-virtual[i, j])
+                                                                     if j in ranks else ''),
+                                              actual_strict_best=(strict_truth[states[i]]['best']
+                                                                  if states[i] in strict_truth else '')))
         t.write_json(args.output / 'progress.json',
                      dict(completed_seeds=[args.first_seed + i for i in range(repeat + 1)]))
     with (args.output / 'test_predictions.csv').open('w', newline='', encoding='utf-8-sig') as f:
@@ -250,6 +337,60 @@ def run(args):
                                  best_epoch=row['training']['best_epoch'],
                                  repair_evaluable=row['repair']['evaluable_test_groups'],
                                  repair_top1=row['repair']['top1_accuracy']))
+    with (args.output / 'repair_orders.csv').open('w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=list(repair_orders[0]))
+        writer.writeheader()
+        writer.writerows(repair_orders)
+    consensus = []
+    consensus_by_state = {}
+    for i in test:
+        predictions = {}
+        base_mean = float(np.mean([p[i] for p in physical_base]))
+        for j, name in enumerate(t.COMPONENTS):
+            values = [float(v[i, j]) for v in physical_virtual if np.isfinite(v[i, j])]
+            if bool(data['virtual_mask'][i, j]) and len(values) == args.repeats:
+                predictions[name] = dict(mean=float(np.mean(values)),
+                                         std=float(np.std(values, ddof=1)))
+        ordered = sorted(predictions, key=lambda name: (predictions[name]['mean'], name))
+        consensus_by_state[states[i]] = ordered
+        ranks = {name: position for position, name in enumerate(ordered, 1)}
+        for name in t.COMPONENTS:
+            value = predictions.get(name)
+            consensus.append(dict(state_id=states[i], component=name,
+                                  rank=ranks.get(name, ''),
+                                  predicted_repaired_Y_mean=value['mean'] if value else '',
+                                  predicted_repaired_Y_std=value['std'] if value else '',
+                                  estimated_improvement_mean=(base_mean - value['mean'])
+                                  if value else '',
+                                  actual_strict_best=(strict_truth[states[i]]['best']
+                                                      if states[i] in strict_truth else '')))
+    with (args.output / 'physical_consensus_repair_order.csv').open(
+            'w', newline='', encoding='utf-8-sig') as f:
+        writer = csv.DictWriter(f, fieldnames=list(consensus[0]))
+        writer.writeheader()
+        writer.writerows(consensus)
+    eligible_changed = []
+    eligible_all_six = []
+    for row in strict_truth.values():
+        ordered = consensus_by_state[row['base']]
+        changed = [name for name in ordered if name in row['changed']]
+        if len(changed) == len(row['changed']):
+            eligible_changed.append(changed[0] == row['best'])
+            if len(ordered) == len(t.COMPONENTS):
+                eligible_all_six.append(ordered[0] == row['best'])
+    consensus_score = dict(strict_test_groups=len(strict_truth),
+                           scorable_changed_groups=len(eligible_changed),
+                           changed_candidate_top1=(sum(eligible_changed)/len(eligible_changed)
+                                                   if eligible_changed else None),
+                           scorable_all_six_groups=len(eligible_all_six),
+                           all_six_top1=(sum(eligible_all_six)/len(eligible_all_six)
+                                         if eligible_all_six else None),
+                           note='Six-component order is a one-at-a-time virtual repair proposal. '
+                                'Changed-candidate score conditions on known faults. '
+                                'Unknown repairs are treated as no-ops only for all-six top1.')
+    t.write_json(args.output / 'strict_test_repair_truth.json',
+                 [strict_repair_truth(row, outcomes)
+                  for row in truth if row['cohort'] == 'test' and row['status'] == 'strict_first'])
     stats = {}
     for kind in t.NETWORKS:
         rows = [r for r in network_rows if r['model'] == kind]
@@ -278,6 +419,7 @@ def run(args):
                   repeats=args.repeats, seeds=[args.first_seed + i for i in range(args.repeats)],
                   networks=stats, paired_comparisons=comparisons,
                   baselines=baselines, per_seed=network_rows,
+                  physical_consensus_repair=consensus_score,
                   limitation='Original held-out test was viewed previously; trial only. '
                              'Repair ranking has few strict test groups.')
     t.write_json(args.output / 'summary.json', report)
@@ -292,7 +434,8 @@ def run(args):
                                                     mean_MAE_difference=val['paired']['mean'])
                                          for kind, val in comparisons.items()},
                    baseline_test_MAE={kind: val['test']['MAE']
-                                      for kind, val in baselines.items()})
+                                      for kind, val in baselines.items()},
+                   physical_consensus_repair=consensus_score)
     print(json.dumps(compact, indent=2), flush=True)
     print('Output:', args.output, flush=True)
 
@@ -303,7 +446,8 @@ if __name__ == '__main__':
     parser.add_argument('--snapshot', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--repeats', type=int, default=5)
-    parser.add_argument('--split-mode', choices=('original_frozen', 'group_8_1_1'),
+    parser.add_argument('--split-mode', choices=('original_frozen', 'group_8_1_1',
+                                                 'repair_8_1_1'),
                         default='original_frozen')
     parser.add_argument('--split-seed', type=int, default=20261205)
     parser.add_argument('--first-seed', type=int, default=42)
