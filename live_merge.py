@@ -51,7 +51,7 @@ def inspect_gap(production, states, minimum):
 
 def prevalidate(allocations, roots, production, source):
     # Apply exactly the graph/X and 10/5-us endpoint verifier used in assembly.
-    sys.path.insert(0, str(source / "assemble_v2"))
+    sys.path.insert(0, str(production / "code" / "assemble_v2"))
     from assemble import FEATURE_OPTIONS, new_sample
 
     protocol = read(production / "code" / "data" / "protocol.json")
