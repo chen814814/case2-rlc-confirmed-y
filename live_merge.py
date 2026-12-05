@@ -60,11 +60,17 @@ def prevalidate(allocations, roots, production, source):
     for ids, root in zip(allocations, roots):
         for state in ids:
             outcome, _ = inspect_result(root, state)
-            if outcome["status"] != "confirmed":
-                raise ValueError(f"{state}: only confirmed Y is eligible for live merge")
-            new_sample(outcome, root, protocol["nominal"], protocol["observation"], FEATURE_OPTIONS)
-            findings[state] = {"Y": outcome["Y"], "lambda_low": outcome["lambda_low"],
-                               "lambda_high": outcome["lambda_high"]}
+            if outcome["status"] == "confirmed":
+                new_sample(outcome, root, protocol["nominal"], protocol["observation"], FEATURE_OPTIONS)
+                findings[state] = {"status": "confirmed", "Y": outcome["Y"],
+                                   "lambda_low": outcome["lambda_low"],
+                                   "lambda_high": outcome["lambda_high"]}
+            elif outcome["status"] == "rejected":
+                if not outcome.get("reason") or outcome.get("Y") not in (None, [], ""):
+                    raise ValueError(f"{state}: rejected outcome has an invalid reason or Y")
+                findings[state] = {"status": "rejected", "reason": outcome["reason"]}
+            else:
+                raise ValueError(f"{state}: not a terminal outcome")
     return findings
 
 
