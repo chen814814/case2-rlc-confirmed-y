@@ -426,8 +426,13 @@ def train_models(output, args):
                   f"strict Top1={result['test_ranking']['strict_top1_accuracy']} "
                   f"(n={len(strict)})", flush=True)
     audit = json.loads((output / "audit.json").read_text(encoding="utf-8"))
-    summary = dict(status="COMPARISON_COMPLETE", snapshot_sha256=digest(output / "snapshot.npz"),
+    strict_test_count = sum(g["strict"] for g in gr_test)
+    summary = dict(status=("COMPARISON_COMPLETE" if rank_available and strict_test_count
+                           else "Y_COMPARISON_ONLY_RANK_EVIDENCE_INSUFFICIENT"),
+                   snapshot_sha256=digest(output / "snapshot.npz"),
                    split_policy=audit["split_policy"], actual_split=audit["actual_split"], models={},
+                   rank_groups_by_split={name: len(items) for name, items in
+                                         (("train", gr_train), ("val", gr_val), ("test", gr_test))},
                    rank_evidence="confirmed single-component restoration controls; only complete two/three-component groups",
                    ranking_input="degraded state's independent observation X; restored-state X excluded")
     for kind in MODELS:
