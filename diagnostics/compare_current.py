@@ -88,7 +88,60 @@ def select_exact_811(merged, confirmed, original_count):
     return np.array(sorted(selected), dtype=int), quotas
 
 
-def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
+def assign_full_811(merged, confirmed, original_count):
+    """Assign every sample and reserve intact restoration comparisons in each holdout."""
+    from ranking import restored_truth
+
+    names = ("train", "val", "test")
+    original = np.asarray(merged["partition"]).astype(str)
+    total = len(original)
+    if total < 10 or total % 10:
+        raise ValueError("full811 requires a sample count divisible by 10")
+    quotas = dict(train=8 * (total // 10), val=total // 10, test=total // 10)
+    state_indices = {row["state_id"]: original_count + i for i, row in enumerate(confirmed)}
+    groups = []
+    for group in restored_truth(confirmed):
+        if all(child is not None for child in group["children"].values()):
+            closure = {state_indices[group["base"]]}
+            closure.update(state_indices[child] for child in group["children"].values())
+            groups.append((group["cohort"], group["base"], closure))
+
+    partition = np.full(total, "", dtype="<U5")
+    partition[:original_count] = original[:original_count]
+    for name in ("val", "test"):
+        # Reserve the base and all its measured controls together. Choose
+        # groups using factor relationships and IDs, without looking at Y.
+        pool = sorted((g for g in groups if g[0] == name), key=lambda g: (-len(g[2]), g[1]))
+        remaining = quotas[name] - int(np.sum(partition == name))
+        if remaining < 0:
+            raise ValueError(f"Original {name} partition exceeds its quota")
+        for _, _, closure in pool:
+            if any(partition[i] not in ("", name) for i in closure):
+                continue
+            additions = sorted(i for i in closure if partition[i] == "")
+            if len(additions) <= remaining:
+                partition[additions] = name
+                remaining -= len(additions)
+
+    for name in ("val", "test"):
+        remaining = quotas[name] - int(np.sum(partition == name))
+        free = np.flatnonzero(partition == "").tolist()
+        # Keep the original holdout assignments where the available quota allows.
+        free.sort(key=lambda i: (original[i] != name, str(merged["sample_id"][i])))
+        partition[free[:remaining]] = name
+    partition[partition == ""] = "train"
+    if Counter(partition.tolist()) != quotas:
+        raise ValueError("Could not assign all samples to the requested quotas")
+
+    # A group spanning partitions is ineligible for rank supervision or scoring.
+    # Its individual cases remain eligible for the single-case Y task.
+    crossing = sum(len({partition[i] for i in closure}) > 1 for _, _, closure in groups)
+    updated = [dict(row, cohort=str(partition[original_count + i]))
+               for i, row in enumerate(confirmed)]
+    return partition, updated, quotas, crossing
+
+
+def audit_snapshot(base, output, split_policy="frozen", ranking_source=None, total_samples=None):
     root = base / "v2"
     code = root / "code"
     # Audit the *server's frozen* feature extractor, original graphs and every
@@ -129,7 +182,14 @@ def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
     # listing once freezes the candidate set while the simulator keeps going.
     files = sorted((root / "results" / "outcomes").glob("*.json"))
     outcomes = [json.loads(path.read_text(encoding="utf-8-sig")) for path in files]
-    confirmed = [o for o in outcomes if o.get("status") == "confirmed"]
+    confirmed_indices = [i for i, o in enumerate(outcomes) if o.get("status") == "confirmed"]
+    if total_samples is not None:
+        needed = total_samples - len(old["sample_id"])
+        if needed < 1 or needed > len(confirmed_indices):
+            raise ValueError(f"Requested {total_samples} samples, available {len(old['sample_id']) + len(confirmed_indices)}")
+        by_publication = sorted(confirmed_indices, key=lambda i: (files[i].stat().st_mtime_ns, files[i].name))
+        confirmed_indices = sorted(by_publication[:needed])
+    confirmed = [outcomes[i] for i in confirmed_indices]
     print(f"AUDIT: {len(confirmed)} confirmed outcomes; ranking source: {ranking_source}", flush=True)
     if not any(o.get("state_id") == "N0001" for o in confirmed):
         raise ValueError("Original V2 pilot N0001 not present")
@@ -183,6 +243,7 @@ def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
             raise ValueError("Restoration family leaks across splits: " + group["base"])
     full_partitions = Counter(map(str, merged["partition"]))
     audited_count = len(merged["sample_id"])
+    crossing = None
     if split_policy == "exact811":
         selection, quotas = select_exact_811(merged, confirmed, 24)
         selected_new = {i - 24 for i in selection if i >= 24}
@@ -191,13 +252,15 @@ def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
         merged = {key: value[selection] if key in PER_SAMPLE else value
                   for key, value in merged.items()}
         truth = restored_truth(confirmed)
+    elif split_policy == "full811":
+        merged["partition"], confirmed, quotas, crossing = assign_full_811(merged, confirmed, 24)
+        sources = [dict(source, split=row["cohort"]) for source, row in zip(sources, confirmed)]
+        truth = restored_truth(confirmed)
     else:
         quotas = None
     partitions = Counter(map(str, merged["partition"]))
     if set(partitions) != {"train", "val", "test"}:
         raise ValueError("One frozen cohort is empty in the current snapshot")
-    # The preexisting split is kept: moving one related restoration state into
-    # another split solely to hit 8:1:1 would leak the answer.
     snapshot_path = output / "snapshot.npz"
     np.savez_compressed(snapshot_path, **merged)
     write_json(output / "confirmed_outcomes.json", confirmed)
@@ -207,6 +270,8 @@ def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
                   terminal_outcomes=len(outcomes), split_policy=split_policy,
                   requested_ratio=[8, 1, 1], exact_811_quotas=quotas,
                   omitted_after_qualification=audited_count - len(merged["sample_id"]),
+                  available_new_confirmed=sum(o.get("status") == "confirmed" for o in outcomes),
+                  complete_restoration_groups_crossing_splits=crossing,
                   audited_split=dict(full_partitions), actual_split=dict(partitions),
                   actual_split_fractions={p: partitions[p] / len(merged["sample_id"])
                                           for p in ("train", "val", "test")},
@@ -476,8 +541,9 @@ def main():
     ap.add_argument("--output", type=Path,
                     default=Path(env["HWC_COMPARISON_OUTPUT"]) if env.get("HWC_COMPARISON_OUTPUT") else None)
     ap.add_argument("--audit-only", action="store_true", default=env.get("HWC_AUDIT_ONLY") == "1")
-    ap.add_argument("--split-policy", choices=("frozen", "exact811"),
+    ap.add_argument("--split-policy", choices=("frozen", "exact811", "full811"),
                     default=env.get("HWC_SPLIT_POLICY", "frozen"))
+    ap.add_argument("--total-samples", type=int, default=env.get("HWC_TOTAL_SAMPLES"))
     ap.add_argument("--resume", action="store_true", default=env.get("HWC_RESUME") == "1",
                     help="Reuse the already audited frozen snapshot")
     ap.add_argument("--device", default=env.get("HWC_TRAIN_DEVICE", "cpu"))
@@ -490,6 +556,9 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--threads", type=int, default=int(env.get("HWC_TRAIN_THREADS", "4")))
     args = ap.parse_args()
+    if args.total_samples is not None and (args.split_policy != "full811"
+            or args.total_samples < 30 or args.total_samples % 10):
+        ap.error("--total-samples requires full811 and a multiple of 10 of at least 30")
     if (min(args.epochs, args.patience, args.batch_size, args.threads) < 1
             or any(seed < 0 for seed in args.seeds) or args.lr <= 0 or args.rank_weight < 0):
         ap.error("Invalid training parameters")
@@ -516,7 +585,7 @@ def main():
             ap.error("Ranking analysis code identity changed")
     else:
         output.mkdir(parents=True, exist_ok=False)
-        audit = audit_snapshot(args.base, output, args.split_policy, ranking_source)
+        audit = audit_snapshot(args.base, output, args.split_policy, ranking_source, args.total_samples)
     print(json.dumps({k: v for k, v in audit.items()
                       if k != "observation_and_endpoint_provenance"}, ensure_ascii=False), flush=True)
     print("REPORT_DIRECTORY:", output, flush=True)
