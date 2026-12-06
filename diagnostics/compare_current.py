@@ -335,7 +335,7 @@ def interval_metrics(y, lower, upper, pred):
                 inside_interval_fraction=float(np.mean(distance <= 1e-8)))
 
 
-def train_models(output, args):
+def train_models(output, args, snapshot_dir=None):
     sys.path.insert(0, str(args.base / "v2" / "code" / "assemble_v2"))
     import torch
     from torch import nn
@@ -345,9 +345,15 @@ def train_models(output, args):
     if args.device.startswith("cuda") and not torch.cuda.is_available():
         raise ValueError("CUDA requested but torch.cuda.is_available() is false")
     device = torch.device(args.device)
-    with np.load(output / "snapshot.npz", allow_pickle=False) as z:
+    ablation = snapshot_dir is not None
+    source = snapshot_dir if ablation else output
+    audit = json.loads((source / "audit.json").read_text(encoding="utf-8"))
+    with np.load(source / "snapshot.npz", allow_pickle=False) as z:
         data = {k: z[k] for k in z.files}
-    outcomes = json.loads((output / "confirmed_outcomes.json").read_text(encoding="utf-8"))
+    if ablation and Counter(map(str, data["partition"])) != audit["actual_split"]:
+        raise ValueError("Saved partitions differ from the audited split")
+    outcome_path = source / "confirmed_outcomes.json"
+    outcomes = json.loads(outcome_path.read_text(encoding="utf-8"))
     groups = rank_groups(outcomes, data)
     p = np.asarray(data["partition"]).astype(str)
     train = np.flatnonzero(p == "train")
@@ -358,6 +364,13 @@ def train_models(output, args):
     x, stats = normalize(data, train)
     np.savez_compressed(output / "train_only_normalization.npz", **stats)
     xt = [torch.as_tensor(a, dtype=torch.float32, device=device) for a in x]
+    variants = [(kind, ALIASES[kind], xt) for kind in MODELS]
+    if ablation:
+        # Zero standardized Xm in every split, including training. Keep the
+        # input width, all C features, mechanism routing and QGNN weights/shape.
+        without_rlc = (xt[0], torch.zeros_like(xt[1]), xt[2])
+        variants = [("QuantityGNN", "QGNN_Xm_on", xt),
+                    ("QuantityGNN", "QGNN_Xm_off", without_rlc)]
     ylo = torch.as_tensor(data["Y_lower"], dtype=torch.float32, device=device)
     yhi = torch.as_tensor(data["Y_upper"], dtype=torch.float32, device=device)
     ym = np.asarray(data["Y_midpoint"], dtype=float)
@@ -376,13 +389,19 @@ def train_models(output, args):
     # An incomplete set is not interpreted as negative evidence. Missing
     # entire training/validation groups makes a rank-head comparison invalid.
     rank_available = bool(gr_train and gr_val and gr_test)
-    config = dict(snapshot_sha256=digest(output / "snapshot.npz"),
+    config = dict(snapshot_sha256=digest(source / "snapshot.npz"),
                   model_code_sha256=digest(Path(__file__).with_name("current_models.py")),
                   trainer_code_sha256=digest(Path(__file__)),
                   seeds=args.seeds, epochs=args.epochs, patience=args.patience,
                   batch_size=args.batch_size, rank_weight=args.rank_weight,
                   lr=args.lr, weight_decay=args.weight_decay, device=args.device,
                   torch_version=torch.__version__)
+    if ablation:
+        if config["torch_version"] != args.original_torch_version:
+            raise ValueError("Use the same PyTorch environment as the original comparison")
+        config.update(experiment="qgnn_rlc_xm_ablation",
+                      confirmed_outcomes_sha256=digest(outcome_path),
+                      threads=args.threads)
     config_path = output / "run_config.json"
     if config_path.is_file():
         if json.loads(config_path.read_text(encoding="utf-8")) != config:
@@ -390,19 +409,22 @@ def train_models(output, args):
     else:
         write_json(config_path, config)
     results = []
-    for kind in MODELS:
+    for kind, variant, inputs in variants:
         for seed in args.seeds:
-            target = output / f"{ALIASES[kind]}_seed{seed}"
+            target = output / f"{variant}_seed{seed}"
             evaluation = target / "evaluation.json"
             checkpoint = target / "checkpoint.pt"
             if evaluation.is_file():
                 old_result = json.loads(evaluation.read_text(encoding="utf-8"))
                 if (not checkpoint.is_file() or digest(checkpoint) != old_result.get("checkpoint_sha256")
-                        or old_result.get("seed") != seed or old_result.get("architecture") != kind):
+                        or old_result.get("seed") != seed or old_result.get("architecture") != kind
+                        or old_result.get("model") != variant):
                     raise ValueError("Completed model checkpoint or evaluation changed: " + str(target))
                 results.append(old_result)
-                print(f"REUSED {ALIASES[kind]} seed {seed}", flush=True)
+                print(f"REUSED {variant} seed {seed}", flush=True)
                 continue
+            if ablation:
+                print(f"Training {variant} seed {seed}", flush=True)
             torch.manual_seed(seed)
             rng = np.random.default_rng(seed)
             model = Case2Model(data, kind).to(device)
@@ -421,7 +443,7 @@ def train_models(output, args):
                 model.train()
                 for batch in np.array_split(rng.permutation(train), max(1, int(np.ceil(len(train) / args.batch_size)))):
                     ids = torch.as_tensor(batch, device=device)
-                    prediction, _ = model(*(t[ids] for t in xt))
+                    prediction, _ = model(*(t[ids] for t in inputs))
                     distance = F.relu(ylo[ids] - prediction) + F.relu(prediction - yhi[ids])
                     loss = distance.square().mean()
                     opt.zero_grad(); loss.backward()
@@ -435,19 +457,19 @@ def train_models(output, args):
                         mask = torch.as_tensor([g["mask"] for g in selected], device=device, dtype=torch.float32)
                         lo = torch.as_tensor([g["lower"] for g in selected], device=device, dtype=torch.float32)
                         hi = torch.as_tensor([g["upper"] for g in selected], device=device, dtype=torch.float32)
-                        _, gain = model(*(t[si] for t in xt))
+                        _, gain = model(*(t[si] for t in inputs))
                         loss = args.rank_weight * ((F.relu(lo - gain) + F.relu(gain - hi)).square() * mask).sum() / mask.sum()
                         opt.zero_grad(); loss.backward()
                         nn.utils.clip_grad_norm_(model.parameters(), 5.); opt.step()
                 model.eval()
                 with torch.no_grad():
                     vi = torch.as_tensor(val, device=device)
-                    yp, _ = model(*(t[vi] for t in xt))
+                    yp, _ = model(*(t[vi] for t in inputs))
                     vp = yp.cpu().numpy()
                     score = interval_metrics(ym[val], data["Y_lower"][val], data["Y_upper"][val], vp)["interval_MAE"]
                     if rank_available:
                         ri = torch.as_tensor([index[g["base"]] for g in gr_val], device=device)
-                        _, gp = model(*(t[ri] for t in xt))
+                        _, gp = model(*(t[ri] for t in inputs))
                         gain = gp.cpu().numpy()
                         rank_error = [np.maximum(np.maximum(np.asarray(g["lower"]) - z,
                                                              z - np.asarray(g["upper"])), 0)[np.asarray(g["mask"], bool)].mean()
@@ -464,12 +486,12 @@ def train_models(output, args):
             model.load_state_dict(best_state); model.eval()
             with torch.no_grad():
                 ids = torch.as_tensor(test, device=device)
-                yp, _ = model(*(t[ids] for t in xt))
+                yp, _ = model(*(t[ids] for t in inputs))
                 predictions = yp.cpu().numpy()
                 gain_predictions = {}
                 if rank_available:
                     ids = torch.as_tensor([index[g["base"]] for g in gr_test], device=device)
-                    _, gp = model(*(t[ids] for t in xt))
+                    _, gp = model(*(t[ids] for t in inputs))
                     gain_predictions = dict(zip((g["base"] for g in gr_test), gp.cpu().numpy()))
             y_rows = [dict(sample_id=str(data["sample_id"][i]),
                            true_Y_interval=[float(data["Y_lower"][i]), float(data["Y_upper"][i])],
@@ -489,7 +511,7 @@ def train_models(output, args):
                     strict_first=g["strict"], true_first=g["best"],
                     strict_top1_correct=(ranked[0] == g["best"]) if g["strict"] else None))
             strict = [r["strict_top1_correct"] for r in ranking_rows if r["strict_top1_correct"] is not None]
-            result = dict(model=ALIASES[kind], architecture=kind, seed=seed,
+            result = dict(model=variant, architecture=kind, seed=seed,
                 best_epoch=best_epoch, validation_score=best,
                 test_Y=interval_metrics(ym[test], data["Y_lower"][test], data["Y_upper"][test], predictions),
                 test_ranking=dict(status="EVALUATED" if rank_available else "INSUFFICIENT_GROUPS",
@@ -505,31 +527,61 @@ def train_models(output, args):
             write_json(target / "history.json", history)
             write_json(target / "evaluation.json", result)
             results.append(result)
-            print(f"{ALIASES[kind]} seed {seed}: interval MAE={result['test_Y']['interval_MAE']:.6f}; "
+            print(f"{variant} seed {seed}: interval MAE={result['test_Y']['interval_MAE']:.6f}; "
                   f"strict Top1={result['test_ranking']['strict_top1_accuracy']} "
                   f"(n={len(strict)})", flush=True)
-    audit = json.loads((output / "audit.json").read_text(encoding="utf-8"))
     strict_test_count = sum(g["strict"] for g in gr_test)
     summary = dict(status=("COMPARISON_COMPLETE" if rank_available and strict_test_count
                            else "Y_COMPARISON_ONLY_RANK_EVIDENCE_INSUFFICIENT"),
-                   snapshot_sha256=digest(output / "snapshot.npz"),
+                   snapshot_sha256=config["snapshot_sha256"],
                    split_policy=audit["split_policy"], actual_split=audit["actual_split"], models={},
                    rank_groups_by_split={name: len(items) for name, items in
                                          (("train", gr_train), ("val", gr_val), ("test", gr_test))},
                    rank_evidence="confirmed single-component restoration controls; only complete two/three-component groups",
                    ranking_input="degraded state's independent observation X; restored-state X excluded")
-    for kind in MODELS:
-        subset = [r for r in results if r["architecture"] == kind]
+    for _, variant, _ in variants:
+        subset = [r for r in results if r["model"] == variant]
         scores = [r["test_ranking"]["strict_top1_accuracy"] for r in subset]
         scores = [s for s in scores if s is not None]
-        summary["models"][ALIASES[kind]] = dict(
+        summary["models"][variant] = dict(
             Y_interval_MAE_mean=float(np.mean([r["test_Y"]["interval_MAE"] for r in subset])),
             Y_midpoint_MAE_proxy_mean=float(np.mean([r["test_Y"]["midpoint_MAE_proxy"] for r in subset])),
             strict_top1_mean=float(np.mean(scores)) if scores else None,
             strict_rank_groups=subset[0]["test_ranking"]["strict_test_groups"],
             seeds=args.seeds)
+    if ablation:
+        summary["experiment"] = "qgnn_rlc_xm_ablation"
+        summary["feature_change"] = "Xm off: six RLC node feature vectors zeroed after train-only standardization; Xq and C unchanged"
+        by_run = {(r["model"], r["seed"]): r for r in results}
+        pairs = []
+        for seed in args.seeds:
+            on, off = (by_run[(variant, seed)] for variant in ("QGNN_Xm_on", "QGNN_Xm_off"))
+            on_top1, off_top1 = (r["test_ranking"]["strict_top1_accuracy"] for r in (on, off))
+            pairs.append(dict(seed=seed,
+                              on_Y_interval_MAE=on["test_Y"]["interval_MAE"],
+                              off_Y_interval_MAE=off["test_Y"]["interval_MAE"],
+                              Y_interval_MAE_improvement=off["test_Y"]["interval_MAE"] - on["test_Y"]["interval_MAE"],
+                              on_strict_top1=on_top1, off_strict_top1=off_top1,
+                              strict_top1_improvement=on_top1 - off_top1 if on_top1 is not None and off_top1 is not None else None))
+        summary["paired_test_results"] = pairs
     write_json(output / "comparison.json", summary)
     return summary
+
+
+def verified_snapshot(base, source, ranking_source):
+    audit_path, snapshot_path = source / "audit.json", source / "snapshot.npz"
+    if not audit_path.is_file() or not snapshot_path.is_file():
+        raise ValueError("An existing audited snapshot is required")
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    if audit.get("status") != "PASS_ALL_CURRENT_SAMPLES" or digest(snapshot_path) != audit.get("snapshot_sha256"):
+        raise ValueError("Frozen snapshot identity changed")
+    code = base / "v2" / "code" / "assemble_v2"
+    for path, key in ((code / "assemble.py", "assembler_sha256"),
+                      (code / "rlc_features.py", "feature_extractor_sha256"),
+                      (ranking_source, "ranking_sha256")):
+        if digest(path) != audit[key]:
+            raise ValueError("Frozen V2 analysis code identity changed: " + path.name)
+    return audit
 
 
 def main():
@@ -546,6 +598,8 @@ def main():
     ap.add_argument("--total-samples", type=int, default=env.get("HWC_TOTAL_SAMPLES"))
     ap.add_argument("--resume", action="store_true", default=env.get("HWC_RESUME") == "1",
                     help="Reuse the already audited frozen snapshot")
+    ap.add_argument("--rlc-ablation-from", type=Path, default=env.get("HWC_RLC_ABLATION_FROM"),
+                    help="Run the QGNN Xm ablation using an existing completed comparison")
     ap.add_argument("--device", default=env.get("HWC_TRAIN_DEVICE", "cpu"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
     ap.add_argument("--epochs", type=int, default=120)
@@ -556,7 +610,7 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--threads", type=int, default=int(env.get("HWC_TRAIN_THREADS", "4")))
     args = ap.parse_args()
-    if args.total_samples is not None and (args.split_policy != "full811"
+    if args.rlc_ablation_from is None and args.total_samples is not None and (args.split_policy != "full811"
             or args.total_samples < 30 or args.total_samples % 10):
         ap.error("--total-samples requires full811 and a multiple of 10 of at least 30")
     if (min(args.epochs, args.patience, args.batch_size, args.threads) < 1
@@ -566,23 +620,35 @@ def main():
     ranking_source = select_ranking_source(args.base, Path(__file__))
     sys.path.insert(0, str(ranking_source.parent))
     sys.path.insert(0, str(args.base / "v2" / "code" / "assemble_v2"))
+    if args.rlc_ablation_from is not None:
+        source = args.rlc_ablation_from.resolve()
+        if source.is_relative_to(args.base / "v2"):
+            ap.error("Ablation output must not be inside the live v2 campaign")
+        audit = verified_snapshot(args.base, source, ranking_source)
+        original = json.loads((source / "run_config.json").read_text(encoding="utf-8"))
+        prior_summary = json.loads((source / "comparison.json").read_text(encoding="utf-8"))
+        if (original["snapshot_sha256"] != audit["snapshot_sha256"]
+                or prior_summary["snapshot_sha256"] != audit["snapshot_sha256"]
+                or prior_summary["actual_split"] != audit["actual_split"]
+                or "QGNN" not in prior_summary["models"]):
+            raise ValueError("Original QGNN comparison does not match the audited snapshot")
+        if original["model_code_sha256"] != digest(Path(__file__).with_name("current_models.py")):
+            raise ValueError("Use the same current_models.py as the original comparison")
+        for key in ("seeds", "epochs", "patience", "batch_size", "rank_weight", "lr", "weight_decay", "device"):
+            setattr(args, key, original[key])
+        args.original_torch_version = original["torch_version"]
+        output = source / "qgnn_rlc_xm_ablation"
+        output.mkdir(exist_ok=True)
+        print("Using audited snapshot:", source / "snapshot.npz", flush=True)
+        print("Ablation output:", output, flush=True)
+        print(json.dumps(train_models(output, args, source), ensure_ascii=False), flush=True)
+        return
     output = args.output or args.base / "analysis" / ("current_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
     output = output.resolve()
     if output == args.base / "v2" or output.is_relative_to(args.base / "v2"):
         ap.error("Output must not be inside the live v2 campaign")
     if args.resume:
-        if not (output / "audit.json").is_file() or not (output / "snapshot.npz").is_file():
-            ap.error("Resume requires an existing audited snapshot")
-        audit = json.loads((output / "audit.json").read_text(encoding="utf-8"))
-        if audit.get("status") != "PASS_ALL_CURRENT_SAMPLES" or digest(output / "snapshot.npz") != audit.get("snapshot_sha256"):
-            ap.error("Frozen snapshot identity changed")
-        code = args.base / "v2" / "code" / "assemble_v2"
-        for filename, key in (("assemble.py", "assembler_sha256"),
-                              ("rlc_features.py", "feature_extractor_sha256")):
-            if digest(code / filename) != audit[key]:
-                ap.error("Frozen V2 analysis code identity changed: " + filename)
-        if digest(ranking_source) != audit["ranking_sha256"]:
-            ap.error("Ranking analysis code identity changed")
+        audit = verified_snapshot(args.base, output, ranking_source)
     else:
         output.mkdir(parents=True, exist_ok=False)
         audit = audit_snapshot(args.base, output, args.split_policy, ranking_source, args.total_samples)
