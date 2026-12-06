@@ -20,6 +20,7 @@ import numpy as np
 MODELS = ("MLP", "QuantityGNN", "MechanismGNN", "BalancedMechanismGNN")
 ALIASES = dict(zip(MODELS, ("MLP", "QGNN", "MGNN", "BMGNN")))
 PARTS = ("Rf1", "Lf1", "Cf1", "Rf2", "Lf2", "Cf2")
+FALLBACK_RANKING_SHA256 = "686d3715ee3621b4b45bbbb2306ab8c6d91c815c30356f2e721328688b1e74af"
 
 
 def digest(path):
@@ -34,6 +35,17 @@ def write_json(path, value):
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temporary.replace(path)
+
+
+def select_ranking_source(base, script):
+    """Use frozen campaign ranking, or a pinned analysis-only copy if absent."""
+    frozen = base / "v2" / "code" / "assemble_v2" / "ranking.py"
+    if frozen.is_file():
+        return frozen
+    fallback = script.with_name("ranking.py")
+    if not fallback.is_file() or digest(fallback) != FALLBACK_RANKING_SHA256:
+        raise ValueError("Frozen ranking.py is absent; download the verified analysis_code/ranking.py")
+    return fallback
 
 
 def select_exact_811(merged, confirmed, original_count):
@@ -76,11 +88,13 @@ def select_exact_811(merged, confirmed, original_count):
     return np.array(sorted(selected), dtype=int), quotas
 
 
-def audit_snapshot(base, output, split_policy="frozen"):
+def audit_snapshot(base, output, split_policy="frozen", ranking_source=None):
     root = base / "v2"
     code = root / "code"
     # Audit the *server's frozen* feature extractor, original graphs and every
     # confirmed endpoint before any training or exclusions are possible.
+    ranking_source = ranking_source or select_ranking_source(base, Path(__file__))
+    sys.path.insert(0, str(ranking_source.parent))
     sys.path.insert(0, str(code / "assemble_v2"))
     from assemble import FEATURE_OPTIONS, PER_SAMPLE, new_sample
     from rlc_features import COMPONENTS, QUANTITIES, graph_schema
@@ -116,11 +130,12 @@ def audit_snapshot(base, output, split_policy="frozen"):
     files = sorted((root / "results" / "outcomes").glob("*.json"))
     outcomes = [json.loads(path.read_text(encoding="utf-8-sig")) for path in files]
     confirmed = [o for o in outcomes if o.get("status") == "confirmed"]
+    print(f"AUDIT: {len(confirmed)} confirmed outcomes; ranking source: {ranking_source}", flush=True)
     if not any(o.get("state_id") == "N0001" for o in confirmed):
         raise ValueError("Original V2 pilot N0001 not present")
     rows, sources, problems = [], [], []
     hashes = set(map(str, old["physical_hash"]))
-    for outcome in confirmed:
+    for number, outcome in enumerate(confirmed, 1):
         try:
             row, provenance = new_sample(outcome, root, protocol["nominal"],
                                          protocol["observation"], FEATURE_OPTIONS)
@@ -137,6 +152,8 @@ def audit_snapshot(base, output, split_policy="frozen"):
             sources.append(provenance)
         except Exception as exc:
             problems.append(dict(state_id=outcome.get("state_id"), error=str(exc)))
+        if number % 10 == 0 or number == len(confirmed):
+            print(f"AUDIT: {number}/{len(confirmed)} checked; issues={len(problems)}", flush=True)
     if problems:
         write_json(output / "audit.json", dict(status="BLOCKED_SAMPLE_ISSUES",
                                               confirmed_outcomes=len(confirmed), issues=problems))
@@ -199,7 +216,7 @@ def audit_snapshot(base, output, split_policy="frozen"):
                     if g["status"] == "strict_first")),
                   old_graph_sha256=digest(original_file),
                   assembler_sha256=digest(code / "assemble_v2" / "assemble.py"),
-                  ranking_sha256=digest(code / "assemble_v2" / "ranking.py"),
+                  ranking_sha256=digest(ranking_source), ranking_source=str(ranking_source),
                   feature_extractor_sha256=digest(code / "assemble_v2" / "rlc_features.py"),
                   observation_and_endpoint_provenance=sources,
                   snapshot_sha256=digest(snapshot_path))
@@ -477,6 +494,9 @@ def main():
             or any(seed < 0 for seed in args.seeds) or args.lr <= 0 or args.rank_weight < 0):
         ap.error("Invalid training parameters")
     args.base = args.base.resolve()
+    ranking_source = select_ranking_source(args.base, Path(__file__))
+    sys.path.insert(0, str(ranking_source.parent))
+    sys.path.insert(0, str(args.base / "v2" / "code" / "assemble_v2"))
     output = args.output or args.base / "analysis" / ("current_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
     output = output.resolve()
     if output == args.base / "v2" or output.is_relative_to(args.base / "v2"):
@@ -489,13 +509,14 @@ def main():
             ap.error("Frozen snapshot identity changed")
         code = args.base / "v2" / "code" / "assemble_v2"
         for filename, key in (("assemble.py", "assembler_sha256"),
-                              ("ranking.py", "ranking_sha256"),
                               ("rlc_features.py", "feature_extractor_sha256")):
             if digest(code / filename) != audit[key]:
                 ap.error("Frozen V2 analysis code identity changed: " + filename)
+        if digest(ranking_source) != audit["ranking_sha256"]:
+            ap.error("Ranking analysis code identity changed")
     else:
         output.mkdir(parents=True, exist_ok=False)
-        audit = audit_snapshot(args.base, output, args.split_policy)
+        audit = audit_snapshot(args.base, output, args.split_policy, ranking_source)
     print(json.dumps({k: v for k, v in audit.items()
                       if k != "observation_and_endpoint_provenance"}, ensure_ascii=False), flush=True)
     print("REPORT_DIRECTORY:", output, flush=True)
