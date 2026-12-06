@@ -1,0 +1,499 @@
+"""Audit a frozen live V2 snapshot and compare four original Case2 models.
+
+No MATLAB invocation and no writes to the simulation campaign. Input features
+come only from the independent observation recordings. All endpoint traces
+are checked by the frozen V2 assembler and used only as Y provenance.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from datetime import datetime
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import numpy as np
+
+MODELS = ("MLP", "QuantityGNN", "MechanismGNN", "BalancedMechanismGNN")
+ALIASES = dict(zip(MODELS, ("MLP", "QGNN", "MGNN", "BMGNN")))
+PARTS = ("Rf1", "Lf1", "Cf1", "Rf2", "Lf2", "Cf2")
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def select_exact_811(merged, confirmed, original_count):
+    """Select a maximum-size exact 8:1:1 subset without cross-cohort moves.
+
+    All valid but unselected samples remain accounted for in the audit. Prefer
+    complete strict restoration families, then other complete families, then
+    sample IDs. This never creates a repair label from incomplete controls.
+    """
+    from ranking import restored_truth
+    partition = np.asarray(merged["partition"]).astype(str)
+    by_split = {p: np.flatnonzero(partition == p).tolist() for p in ("train", "val", "test")}
+    k = min(len(by_split["train"]) // 8, len(by_split["val"]), len(by_split["test"]))
+    if k < 1:
+        raise ValueError("Insufficient disjoint samples for exact 8:1:1")
+    quotas = dict(train=8 * k, val=k, test=k)
+    state_indices = {o["state_id"]: original_count + i for i, o in enumerate(confirmed)}
+    groups = restored_truth(confirmed)
+    selected = set()
+    for name in ("train", "val", "test"):
+        quota = quotas[name]
+        originals = {i for i in by_split[name] if i < original_count}
+        if len(originals) > quota:
+            raise ValueError("Cannot retain the original confirmed 24 with exact 8:1:1")
+        chosen = set(originals)
+        eligible = [g for g in groups if g["cohort"] == name
+                    and all(child is not None for child in g["children"].values())]
+        eligible.sort(key=lambda g: (g["status"] != "strict_first", len(g["changed"]), g["base"]))
+        for group in eligible:
+            closure = {state_indices[group["base"]]}
+            closure.update(state_indices[child] for child in group["children"].values())
+            if len(chosen | closure) <= quota:
+                chosen.update(closure)
+        remaining = sorted((i for i in by_split[name] if i not in chosen),
+                           key=lambda i: str(merged["sample_id"][i]))
+        chosen.update(remaining[:quota - len(chosen)])
+        if len(chosen) != quota:
+            raise ValueError("Cannot fill exact 8:1:1 quota")
+        selected.update(chosen)
+    return np.array(sorted(selected), dtype=int), quotas
+
+
+def audit_snapshot(base, output, split_policy="frozen"):
+    root = base / "v2"
+    code = root / "code"
+    # Audit the *server's frozen* feature extractor, original graphs and every
+    # confirmed endpoint before any training or exclusions are possible.
+    sys.path.insert(0, str(code / "assemble_v2"))
+    from assemble import FEATURE_OPTIONS, PER_SAMPLE, new_sample
+    from rlc_features import COMPONENTS, QUANTITIES, graph_schema
+
+    if tuple(COMPONENTS) != PARTS:
+        raise ValueError("Mechanism component order has changed")
+    for name in ("identity.json", "pilot_verified.json", "pilot_graph_verified.json"):
+        if not (root / "results" / name).is_file():
+            raise ValueError("Frozen V2 identity or pilot evidence missing: " + name)
+    original_file = code / "data" / "old_confirmed_24_graphs.npz"
+    original_manifest = json.loads((code / "data" / "old_confirmed_24.json").read_text(encoding="utf-8-sig"))
+    with np.load(original_file, allow_pickle=False) as z:
+        old = {key: z[key] for key in z.files}
+    if (len(original_manifest) != 24 or len(old["sample_id"]) != 24
+            or set(map(str, old["physical_hash"])) != {str(x["physical_hash"]) for x in original_manifest}
+            or not np.all(old["label_tier"] == "confirmed")):
+        raise ValueError("Original 24 graph/label identities disagree")
+    schema = graph_schema()
+    edge = schema["edge_index"]
+    edge = edge[:, np.all(edge < len(QUANTITIES) + len(COMPONENTS), axis=0)]
+    for key, value in (("edge_index", edge), ("quantity_edge_index", schema["quantity_edge_index"]),
+                       ("mechanism_names", COMPONENTS), ("quantity_names", schema["quantity_names"]),
+                       ("quantity_feature_names", schema["quantity_feature_names"]),
+                       ("mechanism_feature_names", schema["mechanism_feature_names"])):
+        if key not in old or not np.array_equal(old[key], np.asarray(value)):
+            raise ValueError("Original graph schema mismatch: " + key)
+    for key in PER_SAMPLE:
+        if key not in old or old[key].shape[0] != 24:
+            raise ValueError("Missing original sample array: " + key)
+    protocol = json.loads((code / "data" / "protocol.json").read_text(encoding="utf-8-sig"))
+    # An outcome JSON is published atomically by the dispatcher. Taking this
+    # listing once freezes the candidate set while the simulator keeps going.
+    files = sorted((root / "results" / "outcomes").glob("*.json"))
+    outcomes = [json.loads(path.read_text(encoding="utf-8-sig")) for path in files]
+    confirmed = [o for o in outcomes if o.get("status") == "confirmed"]
+    if not any(o.get("state_id") == "N0001" for o in confirmed):
+        raise ValueError("Original V2 pilot N0001 not present")
+    rows, sources, problems = [], [], []
+    hashes = set(map(str, old["physical_hash"]))
+    for outcome in confirmed:
+        try:
+            row, provenance = new_sample(outcome, root, protocol["nominal"],
+                                         protocol["observation"], FEATURE_OPTIONS)
+            h = str(row["physical_hash"])
+            if h in hashes:
+                raise ValueError("Duplicate original or new physical state")
+            for key in PER_SAMPLE:
+                if np.asarray(row[key]).shape != old[key].shape[1:]:
+                    raise ValueError("Graph shape mismatch: " + key)
+            if str(row["partition"]) != str(outcome["cohort"]):
+                raise ValueError("Frozen cohort mismatch")
+            hashes.add(h)
+            rows.append(row)
+            sources.append(provenance)
+        except Exception as exc:
+            problems.append(dict(state_id=outcome.get("state_id"), error=str(exc)))
+    if problems:
+        write_json(output / "audit.json", dict(status="BLOCKED_SAMPLE_ISSUES",
+                                              confirmed_outcomes=len(confirmed), issues=problems))
+        raise ValueError("Input audit blocked; inspect audit.json (live campaign unchanged)")
+    merged = {key: np.concatenate((old[key], np.asarray([r[key] for r in rows]))) for key in PER_SAMPLE}
+    for key in ("Xq", "Xm", "C", "Xq_virtual", "Xm_virtual", "C_virtual",
+                "Y_lower", "Y_upper", "Y_midpoint"):
+        if not np.isfinite(merged[key]).all():
+            raise ValueError("Nonfinite merged array: " + key)
+    if len(set(map(str, merged["sample_id"]))) != len(merged["sample_id"]):
+        raise ValueError("Duplicate sample IDs")
+    if not np.all(merged["label_tier"] == "confirmed"):
+        raise ValueError("Weak or excluded labels entered the confirmed snapshot")
+    if not np.all((merged["Y_lower"] > 0) & (merged["Y_lower"] <= merged["Y_midpoint"])
+                  & (merged["Y_midpoint"] <= merged["Y_upper"])):
+        raise ValueError("Y intervals invalid")
+    merged.update({key: old[key] for key in old if key not in merged})
+    assignment = {str(o["state_id"]): str(o["cohort"]) for o in confirmed}
+    if any(str(o["cohort"]) not in {"train", "val", "test"} for o in confirmed):
+        raise ValueError("Unexpected frozen cohort")
+    # All restoration controls must stay in the base state's assigned cohort.
+    from ranking import restored_truth
+    truth = restored_truth(confirmed)
+    for group in truth:
+        if any(assignment[child] != group["cohort"] for child in group["children"].values()
+               if child is not None):
+            raise ValueError("Restoration family leaks across splits: " + group["base"])
+    full_partitions = Counter(map(str, merged["partition"]))
+    audited_count = len(merged["sample_id"])
+    if split_policy == "exact811":
+        selection, quotas = select_exact_811(merged, confirmed, 24)
+        selected_new = {i - 24 for i in selection if i >= 24}
+        confirmed = [o for i, o in enumerate(confirmed) if i in selected_new]
+        sources = [s for i, s in enumerate(sources) if i in selected_new]
+        merged = {key: value[selection] if key in PER_SAMPLE else value
+                  for key, value in merged.items()}
+        truth = restored_truth(confirmed)
+    else:
+        quotas = None
+    partitions = Counter(map(str, merged["partition"]))
+    if set(partitions) != {"train", "val", "test"}:
+        raise ValueError("One frozen cohort is empty in the current snapshot")
+    # The preexisting split is kept: moving one related restoration state into
+    # another split solely to hit 8:1:1 would leak the answer.
+    snapshot_path = output / "snapshot.npz"
+    np.savez_compressed(snapshot_path, **merged)
+    write_json(output / "confirmed_outcomes.json", confirmed)
+    report = dict(status="PASS_ALL_CURRENT_SAMPLES", original_confirmed=24,
+                  audited_new_confirmed=len(rows), audited_total=audited_count,
+                  selected_new_confirmed=len(confirmed), selected_total=len(merged["sample_id"]),
+                  terminal_outcomes=len(outcomes), split_policy=split_policy,
+                  requested_ratio=[8, 1, 1], exact_811_quotas=quotas,
+                  omitted_after_qualification=audited_count - len(merged["sample_id"]),
+                  audited_split=dict(full_partitions), actual_split=dict(partitions),
+                  actual_split_fractions={p: partitions[p] / len(merged["sample_id"])
+                                          for p in ("train", "val", "test")},
+                  confirmed_rank_groups=dict(Counter(g["cohort"] for g in truth
+                    if all(child is not None for child in g["children"].values()))),
+                  strict_rank_groups=dict(Counter(g["cohort"] for g in truth
+                    if g["status"] == "strict_first")),
+                  old_graph_sha256=digest(original_file),
+                  assembler_sha256=digest(code / "assemble_v2" / "assemble.py"),
+                  ranking_sha256=digest(code / "assemble_v2" / "ranking.py"),
+                  feature_extractor_sha256=digest(code / "assemble_v2" / "rlc_features.py"),
+                  observation_and_endpoint_provenance=sources,
+                  snapshot_sha256=digest(snapshot_path))
+    write_json(output / "audit.json", report)
+    return report
+
+
+def rank_groups(outcomes, data):
+    from ranking import restored_truth
+    indexed = {o["state_id"]: o for o in outcomes}
+    groups = []
+    for truth in restored_truth(outcomes):
+        children = truth["children"]
+        if any(c is None for c in children.values()):
+            continue
+        base = indexed[truth["base"]]
+        mask, lower, upper = np.zeros(6), np.zeros(6), np.zeros(6)
+        for part, child_id in children.items():
+            pos = PARTS.index(part)
+            child = indexed[child_id]
+            # Improvement = Y_base - Y_restored, since lower Y is healthier.
+            lower[pos] = 1 / base["lambda_high"] - 1 / child["lambda_low"]
+            upper[pos] = 1 / base["lambda_low"] - 1 / child["lambda_high"]
+            mask[pos] = 1
+        groups.append(dict(base=base["state_id"], split=truth["cohort"],
+                           changed=list(children), best=truth["best"],
+                           strict=truth["status"] == "strict_first",
+                           mask=mask.tolist(), lower=lower.tolist(), upper=upper.tolist()))
+    return groups
+
+
+def normalize(data, train):
+    result, stats = [], {}
+    for key in ("Xq", "Xm", "C"):
+        x = np.asarray(data[key], dtype=np.float32)
+        mean = x[train].mean(axis=0)
+        scale = x[train].std(axis=0)
+        scale = np.where(scale > 1e-6, scale, 1.)
+        result.append((x - mean) / scale)
+        stats[key + "_mean"] = mean
+        stats[key + "_scale"] = scale
+    return result, stats
+
+
+def interval_metrics(y, lower, upper, pred):
+    error = np.abs(pred - y)
+    distance = np.maximum(np.maximum(lower - pred, pred - upper), 0)
+    return dict(n=int(len(pred)), midpoint_MAE_proxy=float(error.mean()),
+                midpoint_RMSE_proxy=float(np.sqrt((error ** 2).mean())),
+                interval_MAE=float(distance.mean()),
+                inside_interval_fraction=float(np.mean(distance <= 1e-8)))
+
+
+def train_models(output, args):
+    sys.path.insert(0, str(args.base / "v2" / "code" / "assemble_v2"))
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+    from current_models import Case2Model
+    torch.set_num_threads(args.threads)
+    if args.device.startswith("cuda") and not torch.cuda.is_available():
+        raise ValueError("CUDA requested but torch.cuda.is_available() is false")
+    device = torch.device(args.device)
+    with np.load(output / "snapshot.npz", allow_pickle=False) as z:
+        data = {k: z[k] for k in z.files}
+    outcomes = json.loads((output / "confirmed_outcomes.json").read_text(encoding="utf-8"))
+    groups = rank_groups(outcomes, data)
+    p = np.asarray(data["partition"]).astype(str)
+    train = np.flatnonzero(p == "train")
+    val = np.flatnonzero(p == "val")
+    test = np.flatnonzero(p == "test")
+    if not len(train) or not len(val) or not len(test):
+        raise ValueError("All three split partitions must contain audited samples")
+    x, stats = normalize(data, train)
+    np.savez_compressed(output / "train_only_normalization.npz", **stats)
+    xt = [torch.as_tensor(a, dtype=torch.float32, device=device) for a in x]
+    ylo = torch.as_tensor(data["Y_lower"], dtype=torch.float32, device=device)
+    yhi = torch.as_tensor(data["Y_upper"], dtype=torch.float32, device=device)
+    ym = np.asarray(data["Y_midpoint"], dtype=float)
+    index = {}
+    # Outcome order follows the snapshot's new sample order; use the saved
+    # graph physical hashes instead of assuming that the two orders agree.
+    hashes = {str(h): i for i, h in enumerate(data["physical_hash"])}
+    from hashlib import sha256
+    for outcome in outcomes:
+        h = sha256(json.dumps([float(outcome["parameters"][p]) for p in PARTS],
+                             separators=(",", ":")).encode()).hexdigest()
+        index[outcome["state_id"]] = hashes[h]
+    gr_train = [g for g in groups if g["split"] == "train"]
+    gr_val = [g for g in groups if g["split"] == "val"]
+    gr_test = [g for g in groups if g["split"] == "test"]
+    # An incomplete set is not interpreted as negative evidence. Missing
+    # entire training/validation groups makes a rank-head comparison invalid.
+    rank_available = bool(gr_train and gr_val and gr_test)
+    config = dict(snapshot_sha256=digest(output / "snapshot.npz"),
+                  model_code_sha256=digest(Path(__file__).with_name("current_models.py")),
+                  trainer_code_sha256=digest(Path(__file__)),
+                  seeds=args.seeds, epochs=args.epochs, patience=args.patience,
+                  batch_size=args.batch_size, rank_weight=args.rank_weight,
+                  lr=args.lr, weight_decay=args.weight_decay, device=args.device,
+                  torch_version=torch.__version__)
+    config_path = output / "run_config.json"
+    if config_path.is_file():
+        if json.loads(config_path.read_text(encoding="utf-8")) != config:
+            raise ValueError("Snapshot, training code, or settings changed; choose a new output directory")
+    else:
+        write_json(config_path, config)
+    results = []
+    for kind in MODELS:
+        for seed in args.seeds:
+            target = output / f"{ALIASES[kind]}_seed{seed}"
+            evaluation = target / "evaluation.json"
+            checkpoint = target / "checkpoint.pt"
+            if evaluation.is_file():
+                old_result = json.loads(evaluation.read_text(encoding="utf-8"))
+                if (not checkpoint.is_file() or digest(checkpoint) != old_result.get("checkpoint_sha256")
+                        or old_result.get("seed") != seed or old_result.get("architecture") != kind):
+                    raise ValueError("Completed model checkpoint or evaluation changed: " + str(target))
+                results.append(old_result)
+                print(f"REUSED {ALIASES[kind]} seed {seed}", flush=True)
+                continue
+            torch.manual_seed(seed)
+            rng = np.random.default_rng(seed)
+            model = Case2Model(data, kind).to(device)
+            opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+            balanced = False
+            probabilities = None
+            if kind == "BalancedMechanismGNN" and rank_available:
+                tags = [g["best"][0] if g["strict"] else None for g in gr_train]
+                counts = Counter(t for t in tags if t)
+                if len(counts) > 1:
+                    weights = np.array([1 / counts[t] if t in counts else 1 for t in tags], dtype=float)
+                    probabilities = weights / weights.sum()
+                    balanced = True
+            best, best_state, best_epoch, history = float("inf"), None, 0, []
+            for epoch in range(1, args.epochs + 1):
+                model.train()
+                for batch in np.array_split(rng.permutation(train), max(1, int(np.ceil(len(train) / args.batch_size)))):
+                    ids = torch.as_tensor(batch, device=device)
+                    prediction, _ = model(*(t[ids] for t in xt))
+                    distance = F.relu(ylo[ids] - prediction) + F.relu(prediction - yhi[ids])
+                    loss = distance.square().mean()
+                    opt.zero_grad(); loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 5.); opt.step()
+                if rank_available:
+                    order = (rng.choice(len(gr_train), len(gr_train), replace=True, p=probabilities)
+                             if balanced else rng.permutation(len(gr_train)))
+                    for chunk in np.array_split(order, max(1, int(np.ceil(len(order) / args.batch_size)))):
+                        selected = [gr_train[i] for i in chunk]
+                        si = torch.as_tensor([index[g["base"]] for g in selected], device=device)
+                        mask = torch.as_tensor([g["mask"] for g in selected], device=device, dtype=torch.float32)
+                        lo = torch.as_tensor([g["lower"] for g in selected], device=device, dtype=torch.float32)
+                        hi = torch.as_tensor([g["upper"] for g in selected], device=device, dtype=torch.float32)
+                        _, gain = model(*(t[si] for t in xt))
+                        loss = args.rank_weight * ((F.relu(lo - gain) + F.relu(gain - hi)).square() * mask).sum() / mask.sum()
+                        opt.zero_grad(); loss.backward()
+                        nn.utils.clip_grad_norm_(model.parameters(), 5.); opt.step()
+                model.eval()
+                with torch.no_grad():
+                    vi = torch.as_tensor(val, device=device)
+                    yp, _ = model(*(t[vi] for t in xt))
+                    vp = yp.cpu().numpy()
+                    score = interval_metrics(ym[val], data["Y_lower"][val], data["Y_upper"][val], vp)["interval_MAE"]
+                    if rank_available:
+                        ri = torch.as_tensor([index[g["base"]] for g in gr_val], device=device)
+                        _, gp = model(*(t[ri] for t in xt))
+                        gain = gp.cpu().numpy()
+                        rank_error = [np.maximum(np.maximum(np.asarray(g["lower"]) - z,
+                                                             z - np.asarray(g["upper"])), 0)[np.asarray(g["mask"], bool)].mean()
+                                      for g, z in zip(gr_val, gain)]
+                        score += args.rank_weight * float(np.mean(rank_error))
+                if not np.isfinite(score):
+                    raise ValueError("Nonfinite validation loss")
+                history.append(dict(epoch=epoch, validation_score=float(score)))
+                if score < best:
+                    best, best_epoch = score, epoch
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                if epoch >= max(10, args.patience) and epoch - best_epoch >= args.patience:
+                    break
+            model.load_state_dict(best_state); model.eval()
+            with torch.no_grad():
+                ids = torch.as_tensor(test, device=device)
+                yp, _ = model(*(t[ids] for t in xt))
+                predictions = yp.cpu().numpy()
+                gain_predictions = {}
+                if rank_available:
+                    ids = torch.as_tensor([index[g["base"]] for g in gr_test], device=device)
+                    _, gp = model(*(t[ids] for t in xt))
+                    gain_predictions = dict(zip((g["base"] for g in gr_test), gp.cpu().numpy()))
+            y_rows = [dict(sample_id=str(data["sample_id"][i]),
+                           true_Y_interval=[float(data["Y_lower"][i]), float(data["Y_upper"][i])],
+                           true_Y_midpoint_proxy=float(ym[i]), predicted_Y=float(value))
+                      for i, value in zip(test, predictions)]
+            ranking_rows = []
+            for g in gr_test:
+                if not rank_available:
+                    continue
+                scores = gain_predictions[g["base"]]
+                changed = [PARTS[i] for i, flag in enumerate(g["mask"]) if flag]
+                ranked = sorted(changed, key=lambda part: (-float(scores[PARTS.index(part)]), part))
+                ranking_rows.append(dict(base=g["base"], changed=changed,
+                    predicted_order=ranked, predicted_gain={part: float(scores[PARTS.index(part)]) for part in changed},
+                    measured_gain_interval={part: [g["lower"][PARTS.index(part)], g["upper"][PARTS.index(part)]]
+                                            for part in changed},
+                    strict_first=g["strict"], true_first=g["best"],
+                    strict_top1_correct=(ranked[0] == g["best"]) if g["strict"] else None))
+            strict = [r["strict_top1_correct"] for r in ranking_rows if r["strict_top1_correct"] is not None]
+            result = dict(model=ALIASES[kind], architecture=kind, seed=seed,
+                best_epoch=best_epoch, validation_score=best,
+                test_Y=interval_metrics(ym[test], data["Y_lower"][test], data["Y_upper"][test], predictions),
+                test_ranking=dict(status="EVALUATED" if rank_available else "INSUFFICIENT_GROUPS",
+                    complete_test_groups=len(gr_test), strict_test_groups=len(strict),
+                    strict_top1_accuracy=float(np.mean(strict)) if strict else None),
+                balanced_rank_sampling=balanced, predictions=y_rows, rankings=ranking_rows)
+            target.mkdir(exist_ok=True)
+            temporary = target / "checkpoint.tmp.pt"
+            torch.save(dict(state_dict=best_state, architecture=kind, seed=seed,
+                            snapshot_sha256=config["snapshot_sha256"]), temporary)
+            temporary.replace(checkpoint)
+            result["checkpoint_sha256"] = digest(checkpoint)
+            write_json(target / "history.json", history)
+            write_json(target / "evaluation.json", result)
+            results.append(result)
+            print(f"{ALIASES[kind]} seed {seed}: interval MAE={result['test_Y']['interval_MAE']:.6f}; "
+                  f"strict Top1={result['test_ranking']['strict_top1_accuracy']} "
+                  f"(n={len(strict)})", flush=True)
+    audit = json.loads((output / "audit.json").read_text(encoding="utf-8"))
+    summary = dict(status="COMPARISON_COMPLETE", snapshot_sha256=digest(output / "snapshot.npz"),
+                   split_policy=audit["split_policy"], actual_split=audit["actual_split"], models={},
+                   rank_evidence="confirmed single-component restoration controls; only complete two/three-component groups",
+                   ranking_input="degraded state's independent observation X; restored-state X excluded")
+    for kind in MODELS:
+        subset = [r for r in results if r["architecture"] == kind]
+        scores = [r["test_ranking"]["strict_top1_accuracy"] for r in subset]
+        scores = [s for s in scores if s is not None]
+        summary["models"][ALIASES[kind]] = dict(
+            Y_interval_MAE_mean=float(np.mean([r["test_Y"]["interval_MAE"] for r in subset])),
+            Y_midpoint_MAE_proxy_mean=float(np.mean([r["test_Y"]["midpoint_MAE_proxy"] for r in subset])),
+            strict_top1_mean=float(np.mean(scores)) if scores else None,
+            strict_rank_groups=subset[0]["test_ranking"]["strict_test_groups"],
+            seeds=args.seeds)
+    write_json(output / "comparison.json", summary)
+    return summary
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--base", type=Path, default=Path("D:/HWC"))
+    ap.add_argument("--output", type=Path)
+    ap.add_argument("--audit-only", action="store_true")
+    ap.add_argument("--split-policy", choices=("frozen", "exact811"), default="frozen")
+    ap.add_argument("--resume", action="store_true", help="Reuse the already audited frozen snapshot")
+    ap.add_argument("--device", default="cpu")
+    ap.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
+    ap.add_argument("--epochs", type=int, default=120)
+    ap.add_argument("--patience", type=int, default=20)
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--rank-weight", type=float, default=0.3)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--threads", type=int, default=4)
+    args = ap.parse_args()
+    if (min(args.epochs, args.patience, args.batch_size, args.threads) < 1
+            or any(seed < 0 for seed in args.seeds) or args.lr <= 0 or args.rank_weight < 0):
+        ap.error("Invalid training parameters")
+    args.base = args.base.resolve()
+    output = args.output or args.base / "analysis" / ("current_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
+    output = output.resolve()
+    if output == args.base / "v2" or output.is_relative_to(args.base / "v2"):
+        ap.error("Output must not be inside the live v2 campaign")
+    if args.resume:
+        if not (output / "audit.json").is_file() or not (output / "snapshot.npz").is_file():
+            ap.error("Resume requires an existing audited snapshot")
+        audit = json.loads((output / "audit.json").read_text(encoding="utf-8"))
+        if audit.get("status") != "PASS_ALL_CURRENT_SAMPLES" or digest(output / "snapshot.npz") != audit.get("snapshot_sha256"):
+            ap.error("Frozen snapshot identity changed")
+        code = args.base / "v2" / "code" / "assemble_v2"
+        for filename, key in (("assemble.py", "assembler_sha256"),
+                              ("ranking.py", "ranking_sha256"),
+                              ("rlc_features.py", "feature_extractor_sha256")):
+            if digest(code / filename) != audit[key]:
+                ap.error("Frozen V2 analysis code identity changed: " + filename)
+    else:
+        output.mkdir(parents=True, exist_ok=False)
+        audit = audit_snapshot(args.base, output, args.split_policy)
+    print(json.dumps({k: v for k, v in audit.items()
+                      if k != "observation_and_endpoint_provenance"}, ensure_ascii=False), flush=True)
+    print("REPORT_DIRECTORY:", output, flush=True)
+    if not args.audit_only:
+        print(json.dumps(train_models(output, args), ensure_ascii=False), flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print("BLOCKED:", exc, file=sys.stderr)
+        raise
