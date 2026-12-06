@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -451,12 +452,18 @@ def train_models(output, args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--base", type=Path, default=Path("D:/HWC"))
-    ap.add_argument("--output", type=Path)
-    ap.add_argument("--audit-only", action="store_true")
-    ap.add_argument("--split-policy", choices=("frozen", "exact811"), default="frozen")
-    ap.add_argument("--resume", action="store_true", help="Reuse the already audited frozen snapshot")
-    ap.add_argument("--device", default="cpu")
+    # Environment defaults let Windows PowerShell launch the audit without
+    # forwarding any command-line arguments through its native command parser.
+    env = os.environ
+    ap.add_argument("--base", type=Path, default=Path(env.get("HWC_BASE", "D:/HWC")))
+    ap.add_argument("--output", type=Path,
+                    default=Path(env["HWC_COMPARISON_OUTPUT"]) if env.get("HWC_COMPARISON_OUTPUT") else None)
+    ap.add_argument("--audit-only", action="store_true", default=env.get("HWC_AUDIT_ONLY") == "1")
+    ap.add_argument("--split-policy", choices=("frozen", "exact811"),
+                    default=env.get("HWC_SPLIT_POLICY", "frozen"))
+    ap.add_argument("--resume", action="store_true", default=env.get("HWC_RESUME") == "1",
+                    help="Reuse the already audited frozen snapshot")
+    ap.add_argument("--device", default=env.get("HWC_TRAIN_DEVICE", "cpu"))
     ap.add_argument("--seeds", type=int, nargs="+", default=[11, 22, 33])
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--patience", type=int, default=20)
@@ -464,7 +471,7 @@ def main():
     ap.add_argument("--rank-weight", type=float, default=0.3)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
-    ap.add_argument("--threads", type=int, default=4)
+    ap.add_argument("--threads", type=int, default=int(env.get("HWC_TRAIN_THREADS", "4")))
     args = ap.parse_args()
     if (min(args.epochs, args.patience, args.batch_size, args.threads) < 1
             or any(seed < 0 for seed in args.seeds) or args.lr <= 0 or args.rank_weight < 0):
