@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "seed": 42,
+  "lambdas": [
+    1,
+    1.1,
+    1.25,
+    1.5,
+    1.75,
+    2
+  ],
+  "protocol": {
+    "Ts": 0.00001,
+    "Tstop": 2,
+    "operation_end": 0.07,
+    "sample_start": 0.08,
+    "sample_end": 0.35,
+    "sample_stride": 100,
+    "supply_test": {
+      "ramp_start": 0.5,
+      "ramp_end": 0.7,
+      "evaluation_start": 1.5,
+      "evaluation_end": 2,
+      "min_voltage_fraction": 0.8,
+      "min_power_fraction": 0.95
+    }
+  },
+  "configurations": [
+    {
+      "id": "case1_nominal",
+      "case": "case1",
+      "family_id": "case1_nominal_design",
+      "params": {
+        "Vsrc": 100,
+        "Rs": 0.1,
+        "Ls": 0.005,
+        "Cdc": 0.005,
+        "P": 900,
+        "mode": 0
+      },
+      "injected_mechanisms": []
+    }
+  ]
+}
