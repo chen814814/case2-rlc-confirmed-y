@@ -11,6 +11,7 @@ import numpy as np
 
 RELEASE = "case2-rlc-confirmed-y-bb68ea90b3a1c76e058d464883ba57128d40608e"
 FEATURE_KEYS = ("Xq", "Xm", "C")
+RECOVERY_ROLES = ("restore_line_damping", "restore_bus_capacitance")
 
 
 def require(condition, message):
@@ -99,7 +100,119 @@ def assess(model_name, seed, data, labels, base, virtual, comparison):
     return dict(model=model_name, seed=seed, **scored)
 
 
-def run(base, source, output):
+def observed_repairs(folder, plan, data, labels, comparison):
+    """Load each planned restoration's own baseline observation and confirmed truth."""
+    from dataset_tools.case1_bulk import compare_repairs
+
+    bounds = comparison.read(folder / "boundaries.json")
+    indices = np.flatnonzero((labels["categories"] == "double") & (labels["targets"] >= 0)
+                             & data["virtual_mask"].all(axis=1))
+    require(len(indices) > 0, "No scoreable paired dual-degradation cases")
+    inputs, truth, controls = [], [], []
+    with np.load(folder / "confirmed_features.npz", allow_pickle=False) as raw:
+        ids, y = raw["configuration_id"], raw["Y"].reshape(-1)
+        valid = raw["Y_mask"].reshape(-1).astype(bool)
+        q, m = raw["Xq"], raw["Xm"]
+        for i in indices:
+            cid = labels["ids"][i]
+            family = plan["states"][cid]["family_id"]
+            children = plan["primary"][cid]["repairs"]
+            pair = tuple(children[role] for role in RECOVERY_ROLES)
+            require(len(set(pair + (cid,))) == 3, f"Invalid restoration IDs: {cid}")
+            mapping = {"dual_degraded": bounds[cid],
+                       **{role: bounds[child] for role, child in zip(RECOVERY_ROLES, pair)}}
+            for boundary in mapping.values():
+                require(boundary["status"] == "confirmed" and boundary["lambda_bracket"] is not None,
+                        f"Unconfirmed restoration truth: {cid}")
+            winner = compare_repairs(mapping, RECOVERY_ROLES)["preferred_repair"]
+            require(comparison.COMPONENT.get(winner, -1) == labels["targets"][i],
+                    f"Restoration truth differs from the holdout audit: {cid}")
+            pair_inputs, pair_y = [], []
+            for child in pair:
+                matches = (ids == child) & valid
+                midpoint = 2 / sum(bounds[child]["lambda_bracket"])
+                require(plan["states"][child]["family_id"] == family and matches.any()
+                        and np.all(raw["family_id"][matches] == family)
+                        and np.all(raw["split"][matches] == "test")
+                        and np.allclose(raw["multiplier"][matches], 1)
+                        and np.allclose(y[matches], midpoint), f"Missing or inconsistent real observation: {child}")
+                pair_inputs.append((q[matches].mean(axis=0)[:, None], m[matches].mean(axis=0)))
+                pair_y.append(midpoint)
+            inputs.append(pair_inputs)
+            truth.append(pair_y)
+            controls.append(pair)
+    features = dict(Xq=np.asarray([[sample[0] for sample in pair] for pair in inputs]),
+                    Xm=np.asarray([[sample[1] for sample in pair] for pair in inputs]),
+                    C=np.empty((len(indices), 2, 0)))
+    require(all(features[key].shape == data[key + "_virtual"][indices].shape
+                and np.isfinite(features[key]).all() for key in FEATURE_KEYS), "Invalid real repair features")
+    return dict(indices=indices, features=features, true_y=np.asarray(truth), controls=controls)
+
+
+def paired_repair_rows(name, seed, data, labels, observed, base_y, virtual_y, observed_y, comparison):
+    def pick(values):
+        # Use the comparison's sort key, including its component-name tie break.
+        return min(range(len(comparison.REPAIRS)), key=lambda j: (values[j], comparison.REPAIRS[j]))
+
+    ix = observed["indices"]
+    require(np.isfinite(base_y[ix]).all() and np.isfinite(virtual_y[ix]).all()
+            and np.isfinite(observed_y).all(), f"Nonfinite paired predictions: {name}, seed {seed}")
+    for position, i in enumerate(ix):
+        vr, obs, ref = virtual_y[i], observed_y[position], observed["true_y"][position]
+        truth = int(labels["targets"][i])
+        virtual_choice, observed_choice = pick(vr), pick(obs)
+        row = dict(model=name, seed=seed, configuration=labels["ids"][i],
+                   true_best=comparison.REPAIRS[truth],
+                   virtual_top1=comparison.REPAIRS[virtual_choice],
+                   observed_top1=comparison.REPAIRS[observed_choice],
+                   virtual_hit=virtual_choice == truth, observed_hit=observed_choice == truth,
+                   true_base_y=float(data["Y_midpoint"][i]), predicted_base_y=float(base_y[i]))
+        for j, component in enumerate(comparison.REPAIRS):
+            row.update({f"restored_id_{component}": observed["controls"][position][j],
+                        f"true_y_{component}": float(ref[j]), f"virtual_y_{component}": float(vr[j]),
+                        f"observed_y_{component}": float(obs[j])})
+        yield row
+
+
+def save_paired_diagnostic(output, plan, config, observed, rows, comparison):
+    def outcome(group, prefix):
+        hits = sum(row[prefix + "_hit"] for row in group)
+        by_truth = {}
+        for component in comparison.REPAIRS:
+            cases = [row for row in group if row["true_best"] == component]
+            by_truth[component] = dict(n=len(cases), hits=sum(row[prefix + "_hit"] for row in cases))
+        return dict(hits=hits, top1=hits / len(group), by_truth=by_truth,
+                    predictions=dict(Counter(row[prefix + "_top1"] for row in group)),
+                    mae_by_repair={component: float(np.mean([
+                        abs(row[f"{prefix}_y_{component}"] - row[f"true_y_{component}"]) for row in group
+                    ])) for component in comparison.REPAIRS})
+
+    models = {}
+    for name in comparison.ARMS.values():
+        group = [row for row in rows if row["model"] == name]
+        models[name] = dict(virtual=outcome(group, "virtual"), observed=outcome(group, "observed"),
+                            wrong_to_right=sum(not r["virtual_hit"] and r["observed_hit"] for r in group),
+                            right_to_wrong=sum(r["virtual_hit"] and not r["observed_hit"] for r in group),
+                            per_seed=[dict(seed=seed, virtual_hits=sum(r["virtual_hit"] for r in group if r["seed"] == seed),
+                                           observed_hits=sum(r["observed_hit"] for r in group if r["seed"] == seed))
+                                      for seed in config["seeds"]])
+    output.mkdir(parents=True, exist_ok=True)
+    target = output / "recovery_input_per_case.csv"
+    temp = target.with_suffix(".pending")
+    with temp.open("w", encoding="utf-8-sig", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+    temp.replace(target)
+    path = output / "recovery_input_diagnostic.json"
+    report = dict(status="COMPLETE", cohort="holdout7", families=sorted(plan["split"]),
+                  dual_cases_per_seed=len(observed["indices"]), seeds=config["seeds"],
+                  training_snapshot_sha256=config["data_sha256"], models=models)
+    comparison.save_json(path, report)
+    print(json.dumps(dict(dual_cases_per_seed=report["dual_cases_per_seed"], result=str(path)), indent=2), flush=True)
+
+
+def run(base, source, output, compare_recovery_inputs=False):
     sys.path.insert(0, str(source))
     from dataset_tools import case1_compare as comparison
     from dataset_tools.case1_models import Regressor
@@ -123,6 +236,7 @@ def run(base, source, output):
     require(not (set(old_split) & set(plan["split"])), "Holdout overlaps original load families")
     with np.load(old / "case1_static.npz", allow_pickle=False) as original:
         data, labels, coverage = load_holdout(holdout, original, plan, comparison)
+    observed = observed_repairs(holdout, plan, data, labels, comparison) if compare_recovery_inputs else None
 
     train, val = (np.flatnonzero(old_labels["split"] == name) for name in ("train", "val"))
     _, expected = comparison.normalized(old_data, train)
@@ -135,10 +249,14 @@ def run(base, source, output):
             for suffix in ("", "_virtual"):
                 name = key + suffix
                 arrays[name] = torch.from_numpy(((data[name] - mean) / scale).astype(np.float32))
+            if observed is not None:
+                actual = observed["features"][key]
+                arrays[key + "_observed"] = torch.from_numpy(((actual - mean) / scale).astype(np.float32))
 
     seeds = config["seeds"]
     require(seeds == list(comparison.SEEDS), "Original training comparison seed list is incomplete")
     runs = []
+    paired_rows = []
     for seed in seeds:
         for kind, name in comparison.ARMS.items():
             path = checkpoint_dir / f"seed_{seed}" / f"{kind}.pt"
@@ -153,7 +271,18 @@ def run(base, source, output):
                 predicted = model(*(arrays[k] for k in FEATURE_KEYS)).numpy().astype(float)
                 restored = model(*(arrays[k + "_virtual"].flatten(0, 1) for k in FEATURE_KEYS))
                 restored = restored.reshape(-1, 2).numpy().astype(float)
-            runs.append(assess(name, seed, data, labels, predicted, restored, comparison))
+                if observed is not None:
+                    actual = model(*(arrays[k + "_observed"].flatten(0, 1) for k in FEATURE_KEYS))
+                    actual = actual.reshape(-1, 2).numpy().astype(float)
+            if observed is not None:
+                paired_rows.extend(paired_repair_rows(name, seed, data, labels, observed, predicted,
+                                                      restored, actual, comparison))
+            else:
+                runs.append(assess(name, seed, data, labels, predicted, restored, comparison))
+
+    if observed is not None:
+        save_paired_diagnostic(output, plan, config, observed, paired_rows, comparison)
+        return
 
     # Reproduce the voltage-drop baseline using the original train and validation indices.
     def voltage_drop(x):
@@ -205,11 +334,13 @@ def main():
     parser.add_argument("--base", type=Path, default=Path(r"D:\HWC\case1"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--compare-recovery-inputs", action="store_true",
+                        help="Compare virtual and observed restoration inputs for the same strict dual cases.")
     args = parser.parse_args()
     base = args.base.resolve()
     source = (args.source or base / "source_200" / RELEASE / "case1_200").resolve()
     output = (args.output or base / "boundary_followup_v1" / "holdout7" / "evaluation").resolve()
-    run(base, source, output)
+    run(base, source, output, args.compare_recovery_inputs)
 
 
 if __name__ == "__main__":
