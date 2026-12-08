@@ -255,8 +255,15 @@ def initial_responses(base, control, original, job, nominal, est, component, ali
         raise ValueError("No samples for the original replay reference state")
     names = ("Isrc", "Vbus")
     reference = np.array([aligned_signal(base, k, time[pre]).mean() for k in names])
-    parent_start, restored_start = (np.array([aligned_signal(trace, k, [time[0]])[0] for k in names])
-                                    for trace in (base, control))
+    parent_start = np.array([aligned_signal(base, k, [time[0]])[0] for k in names])
+    states = [(INITIAL_VARIANTS[1], parent_start)]
+    starts = dict(base_start_Isrc_A=float(parent_start[0]), base_start_Vbus_V=float(parent_start[1]),
+                  reference_Isrc_A=float(reference[0]), reference_Vbus_V=float(reference[1]))
+    if control is not None:
+        restored_start = np.array([aligned_signal(control, k, [time[0]])[0] for k in names])
+        states.append((INITIAL_VARIANTS[2], restored_start))
+        starts.update(recorded_restored_start_Isrc_A=float(restored_start[0]),
+                      recorded_restored_start_Vbus_V=float(restored_start[1]))
     p0 = aligned_signal(base, "Pref", time[pre]).mean()
     inductance = nominal["Ls"]
 
@@ -272,7 +279,7 @@ def initial_responses(base, control, original, job, nominal, est, component, ali
     p, base_v, base_i, load, cap = (aligned_signal(base, k, time)
                                     for k in ("Pref", "Vbus", "Isrc", "Icpl", "Icap"))
     result = {"original": original}
-    for variant, state in zip(INITIAL_VARIANTS[1:], (parent_start, restored_start)):
+    for variant, state in states:
         di, dv = (free_response(repair, state) - base_response).T
         v, i = original["Vbus"] + dv, original["Isrc"] + di
         if (not np.isfinite([v, i]).all() or np.max(np.abs(v - base_v)) > .25 * nominal["Vsrc"]
@@ -282,10 +289,6 @@ def initial_responses(base, control, original, job, nominal, est, component, ali
         load_delta = p / v - p / base_v
         result[variant] = dict(original, Vbus=v, Isrc=i, Icpl=load + load_delta,
                                Icap=cap + (i - base_i) - load_delta)
-    starts = dict(base_start_Isrc_A=float(parent_start[0]), base_start_Vbus_V=float(parent_start[1]),
-                  recorded_restored_start_Isrc_A=float(restored_start[0]),
-                  recorded_restored_start_Vbus_V=float(restored_start[1]),
-                  reference_Isrc_A=float(reference[0]), reference_Vbus_V=float(reference[1]))
     return result, starts
 
 

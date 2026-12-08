@@ -212,7 +212,117 @@ def save_paired_diagnostic(output, plan, config, observed, rows, comparison):
     print(json.dumps(dict(dual_cases_per_seed=report["dual_cases_per_seed"], result=str(path)), indent=2), flush=True)
 
 
-def run(base, source, output, compare_recovery_inputs=False):
+def equilibrium_capacity(source_voltage, base_power, r, l, c, voltage_floor, search_cap):
+    """Case 1 ideal-CPL limit under the high-voltage equilibrium and local stability tests."""
+    require(np.isfinite([source_voltage, base_power, r, l, c, voltage_floor, search_cap]).all()
+            and min(source_voltage, base_power, r, l, c, voltage_floor) > 0 and search_cap >= 1,
+            "Invalid input to the Case 1 physical baseline")
+    # High branch: P/v**2 = (source_voltage/v - 1)/r, det(J) >= 0.
+    # trace(J) <= 0 requires P/v**2 <= r*c/l for an ideal CPL.
+    v = max(voltage_floor, source_voltage / 2, source_voltage / (1 + r*r*c/l))
+    capacity = (source_voltage - v) * v / (r * base_power)
+    return float(np.clip(capacity, .05, search_cap))
+
+
+def measured_start_inputs(holdout, plan, data, labels, comparison):
+    from Audit_Case1_Virtual_Replay import identify_rc, initial_responses
+    from dataset_tools.case1_virtual import restore_traces
+    from dataset_tools.pipeline import NOMINAL, _read_record, _static_features, aligned_signal
+
+    coarse = holdout / "coarse"
+    manifest = comparison.read(coarse / "manifest.json")
+    with np.load(holdout / "confirmed_features.npz", allow_pickle=False) as raw:
+        require(str(raw["manifest_id"].item()) == manifest["manifest_id"]
+                and str(raw["execution_fingerprint"].item()) == plan["model_fingerprint"],
+                "Holdout raw manifest differs from the confirmed export")
+    jobs = [j for j in manifest["jobs"] if j["multiplier"] == 1]
+    baseline = {j["configuration_id"]: j for j in jobs}
+    require(len(baseline) == len(jobs), "Duplicate lambda=1 holdout observations")
+    expected = data["virtual_mask"]
+    measured = dict(data, Xq_virtual=data["Xq_virtual"].copy(), Xm_virtual=data["Xm_virtual"].copy(),
+                    virtual_mask=np.zeros_like(expected))
+    nominal = NOMINAL["case1"]
+    protocol = plan["protocol"]
+    voltage_floor = nominal["Vsrc"] * protocol["supply_test"]["min_voltage_fraction"]
+    search_cap = max(plan["coarse_grid"])
+    physics_y, replay_audit = [], []
+    for i, cid in enumerate(labels["ids"]):
+        job = baseline[cid]
+        require(job["split"] == "test" and job["family_id"] == plan["states"][cid]["family_id"]
+                and job["protocol"] == protocol, f"Unexpected baseline protocol or identity: {cid}")
+        obs = _read_record(coarse, job, manifest["manifest_id"])
+        require(obs["status"] == "ok" and obs.get("execution_fingerprint") == plan["model_fingerprint"],
+                f"Missing or unverified holdout baseline: {cid} ({job['id']}.mat)")
+        q, m, time, _ = _static_features(obs, job)
+        require(np.allclose(q.mean(axis=0)[:, None], data["Xq"][i])
+                and np.allclose(m.mean(axis=0), data["Xm"][i]), f"Baseline features differ from archive: {cid}")
+        # Both replay and the physical baseline use the degraded observation's R/C estimates.
+        est = identify_rc(obs, job, nominal, aligned_signal)
+        guarded = {key: float(np.clip(est[key], .1 * nominal[key], 10 * nominal[key])) for key in comparison.REPAIRS}
+        source_voltage, base_power = (float(aligned_signal(obs, key, time).mean()) for key in ("Vsrc", "Pref"))
+        states = [guarded] + [dict(guarded, **{key: nominal[key]}) for key in comparison.REPAIRS]
+        capacities = [equilibrium_capacity(source_voltage, base_power, s["Rs"], nominal["Ls"], s["Cdc"],
+                                           voltage_floor, search_cap) for s in states]
+        physics_y.append([1 / lam for lam in capacities])
+        row = dict(configuration=cid, family=job["family_id"], parent_job_id=job["id"],
+                   estimated_Rs=est["Rs"], estimated_Cdc=est["Cdc"], measured_Vsrc=source_voltage,
+                   measured_Pref=base_power, physics_base_lambda=capacities[0],
+                   physics_Rs_lambda=capacities[1], physics_Cdc_lambda=capacities[2])
+        for j, (component, legacy) in enumerate(zip(comparison.REPAIRS, restore_traces(obs, job, nominal))):
+            status = "original_unavailable"
+            if expected[i, j]:
+                require(legacy is not None, f"Cannot reproduce original virtual observation: {cid}/{component}")
+                q0, m0, _, _ = _static_features(legacy, job)
+                require(np.allclose(q0.mean(axis=0)[:, None], data["Xq_virtual"][i, j])
+                        and np.allclose(m0.mean(axis=0), data["Xm_virtual"][i, j]),
+                        f"Original virtual features differ from archive: {cid}/{component}")
+                # No physical restoration trace is read for the measured-start prediction.
+                variants, start = initial_responses(obs, None, legacy, job, nominal, est, component, aligned_signal)
+                trace = variants["measured_baseline_start"]
+                row.update(start)
+                status = "replay_guard_rejected"
+                if trace is not None:
+                    try:
+                        q1, m1, _, _ = _static_features(trace, job)
+                    except ValueError as exc:
+                        status = f"invalid_corrected_features: {exc}"
+                    else:
+                        measured["Xq_virtual"][i, j] = q1.mean(axis=0)[:, None]
+                        measured["Xm_virtual"][i, j] = m1.mean(axis=0)
+                        measured["virtual_mask"][i, j] = True
+                        status = "ok"
+            row[f"{component}_measured_start_status"] = status
+        replay_audit.append(row)
+        if (i + 1) % 10 == 0 or i + 1 == len(labels["ids"]):
+            print(f"Holdout degraded observations processed: {i + 1}/{len(labels['ids'])}", flush=True)
+    return measured, np.asarray(physics_y), replay_audit
+
+
+def summarize_runs(runs):
+    models = {}
+    for run in runs:
+        models.setdefault(run["model"], []).append(run)
+    result = {}
+    for name, rows in models.items():
+        y = {metric: float(np.mean([r["Y"][metric] for r in rows])) for metric in ("MAE", "interval_MAE", "RMSE")}
+        top1 = {}
+        for subset in ("single", "multiple", "combined"):
+            hits = [row["repair"][subset]["hits"] for row in rows]
+            denominator = rows[0]["repair"][subset]["n"]
+            category = "double" if subset == "multiple" else subset
+            selected = [p for row in rows for p in row["orders"] if p["rank"] == 1 and p["true_best"]
+                        and (subset == "combined" or p["kind"] == category)]
+            by_truth = {c: dict(n=sum(p["true_best"] == c for p in selected),
+                                hits=sum(p["true_best"] == p["component"] == c for p in selected))
+                        for c in ("Rs", "Cdc")}
+            top1[subset] = dict(n_per_seed=denominator, hits_by_seed=hits, by_truth=by_truth,
+                                mean_top1=float(np.mean(hits) / denominator) if denominator else None)
+        result[name] = dict(Y_mean=y, repair=top1,
+                            per_seed=[dict(seed=r["seed"], Y=r["Y"], repair=r["repair"]) for r in rows])
+    return result
+
+
+def run(base, source, output, compare_recovery_inputs=False, evaluate_measured_start=False):
     sys.path.insert(0, str(source))
     from dataset_tools import case1_compare as comparison
     from dataset_tools.case1_models import Regressor
@@ -236,7 +346,16 @@ def run(base, source, output, compare_recovery_inputs=False):
     require(not (set(old_split) & set(plan["split"])), "Holdout overlaps original load families")
     with np.load(old / "case1_static.npz", allow_pickle=False) as original:
         data, labels, coverage = load_holdout(holdout, original, plan, comparison)
+    require(not (evaluate_measured_start and compare_recovery_inputs), "Choose one holdout evaluation mode")
     observed = observed_repairs(holdout, plan, data, labels, comparison) if compare_recovery_inputs else None
+    measured = physics_y = replay_audit = None
+    if evaluate_measured_start:
+        measured, physics_y, replay_audit = measured_start_inputs(holdout, plan, data, labels, comparison)
+        # Compare all methods on the same accepted recovery pairs.
+        data["virtual_mask"] = measured["virtual_mask"]
+        paired = data["virtual_mask"].all(axis=1) & (labels["targets"] >= 0)
+        coverage["matched_single"] = int((paired & (labels["categories"] == "single")).sum())
+        coverage["matched_dual"] = int((paired & (labels["categories"] == "double")).sum())
 
     train, val = (np.flatnonzero(old_labels["split"] == name) for name in ("train", "val"))
     _, expected = comparison.normalized(old_data, train)
@@ -252,10 +371,14 @@ def run(base, source, output, compare_recovery_inputs=False):
             if observed is not None:
                 actual = observed["features"][key]
                 arrays[key + "_observed"] = torch.from_numpy(((actual - mean) / scale).astype(np.float32))
+            if measured is not None:
+                x = measured[key + "_virtual"]
+                arrays[key + "_measured"] = torch.from_numpy(((x - mean) / scale).astype(np.float32))
 
     seeds = config["seeds"]
     require(seeds == list(comparison.SEEDS), "Original training comparison seed list is incomplete")
     runs = []
+    measured_runs = []
     paired_rows = []
     for seed in seeds:
         for kind, name in comparison.ARMS.items():
@@ -274,11 +397,16 @@ def run(base, source, output, compare_recovery_inputs=False):
                 if observed is not None:
                     actual = model(*(arrays[k + "_observed"].flatten(0, 1) for k in FEATURE_KEYS))
                     actual = actual.reshape(-1, 2).numpy().astype(float)
+                if measured is not None:
+                    replay = model(*(arrays[k + "_measured"].flatten(0, 1) for k in FEATURE_KEYS))
+                    replay = replay.reshape(-1, 2).numpy().astype(float)
             if observed is not None:
                 paired_rows.extend(paired_repair_rows(name, seed, data, labels, observed, predicted,
                                                       restored, actual, comparison))
             else:
                 runs.append(assess(name, seed, data, labels, predicted, restored, comparison))
+            if measured is not None:
+                measured_runs.append(assess(name, seed, measured, labels, predicted, replay, comparison))
 
     if observed is not None:
         save_paired_diagnostic(output, plan, config, observed, paired_rows, comparison)
@@ -289,28 +417,24 @@ def run(base, source, output, compare_recovery_inputs=False):
         return x[..., 0, 0] - x[..., 1, 0]
 
     old_drop, base_drop = voltage_drop(old_data["Xq"]), voltage_drop(data["Xq"])
-    virtual_drop = voltage_drop(data["Xq_virtual"]).reshape(-1)
-    pred, ridge = comparison.ridge_predict(
-        np.concatenate((old_drop, base_drop, virtual_drop))[:, None], old_data["Y_midpoint"], train, val)
-    holdout_pred = pred[len(old_drop):]
-    n = len(base_drop)
-    runs.append(assess("VoltageDropRidge", None, data, labels,
-                       holdout_pred[:n], holdout_pred[n:].reshape(-1, 2), comparison))
+    variants = [("original", data, runs)]
+    if measured is not None:
+        variants.append(("measured_start", measured, measured_runs))
+    for variant, inputs, scored in variants:
+        virtual_drop = voltage_drop(inputs["Xq_virtual"]).reshape(-1)
+        pred, ridge = comparison.ridge_predict(
+            np.concatenate((old_drop, base_drop, virtual_drop))[:, None], old_data["Y_midpoint"], train, val)
+        holdout_pred = pred[len(old_drop):]
+        n = len(base_drop)
+        scored.append(assess("VoltageDropRidge", None, inputs, labels,
+                             holdout_pred[:n], holdout_pred[n:].reshape(-1, 2), comparison))
+    if measured is not None:
+        measured_runs.append(assess("PhysicalEquilibrium", None, measured, labels,
+                                    physics_y[:, 0], physics_y[:, 1:].copy(), comparison))
 
-    models, orders = {}, []
-    for run in runs:
-        orders.extend(dict(model=run["model"], seed=run["seed"], **row) for row in run["orders"])
-        models.setdefault(run["model"], []).append(dict(seed=run["seed"], Y=run["Y"], repair=run["repair"]))
-    for name, rows in models.items():
-        y = {metric: float(np.mean([r["Y"][metric] for r in rows]))
-             for metric in ("MAE", "interval_MAE", "RMSE")}
-        top1 = {}
-        for subset in ("single", "multiple", "combined"):
-            hits = [row["repair"][subset]["hits"] for row in rows]
-            denominator = rows[0]["repair"][subset]["n"]
-            top1[subset] = dict(n_per_seed=denominator, hits_by_seed=hits,
-                                mean_top1=float(np.mean(hits) / denominator) if denominator else None)
-        models[name] = dict(Y_mean=y, repair=top1, per_seed=rows)
+    orders = [dict(replay=variant, model=r["model"], seed=r["seed"], **row)
+              for variant, _, scored in variants for r in scored for row in r["orders"]]
+    models = summarize_runs(measured_runs if measured is not None else runs)
 
     output.mkdir(parents=True, exist_ok=True)
     if orders:
@@ -321,9 +445,20 @@ def run(base, source, output, compare_recovery_inputs=False):
             writer.writeheader()
             writer.writerows(orders)
         temp.replace(target)
+    if replay_audit:
+        from Audit_Case1_Virtual_Replay import write_csv
+        write_csv(output / "holdout_measured_start_inputs.csv", replay_audit)
     report = dict(status="COMPLETE", cohort="holdout7", families=sorted(plan["split"]),
                   train_states=len(train), val_states=len(val), seeds=seeds, coverage=coverage,
                   training_snapshot_sha256=config["data_sha256"], voltage_drop_ridge_fit=ridge, models=models)
+    if measured is not None:
+        report.update(replay="measured_degraded_initial_state",
+                      original_replay_matched=summarize_runs(runs),
+                      physical_baseline=dict(method="Identified R/C, fixed nominal L, ideal-CPL equilibrium and local stability",
+                                             sources="Same degraded lambda=1 observations; no restored traces or injected component values",
+                                             constraints="High-voltage branch and the Case 1 service-voltage floor; ideal load delivers the command",
+                                             lambda_floor=.05, lambda_cap=max(plan["coarse_grid"]),
+                                             repaired_lambda_ties=sum(bool(a == b) for a, b in physics_y[:, 1:])))
     path = output / "holdout_comparison.json"
     comparison.save_json(path, report)
     print(json.dumps(dict(coverage=coverage, result=str(path)), indent=2), flush=True)
@@ -334,13 +469,19 @@ def main():
     parser.add_argument("--base", type=Path, default=Path(r"D:\HWC\case1"))
     parser.add_argument("--source", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--compare-recovery-inputs", action="store_true",
-                        help="Compare virtual and observed restoration inputs for the same strict dual cases.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare-recovery-inputs", action="store_true",
+                      help="Compare virtual and observed restoration inputs for the same strict dual cases.")
+    mode.add_argument("--measured-start-physics", action="store_true",
+                      help="Score measured-start replay and the Case 1 physical baseline on holdout7.")
     args = parser.parse_args()
     base = args.base.resolve()
     source = (args.source or base / "source_200" / RELEASE / "case1_200").resolve()
-    output = (args.output or base / "boundary_followup_v1" / "holdout7" / "evaluation").resolve()
-    run(base, source, output, args.compare_recovery_inputs)
+    default_output = base / "boundary_followup_v1" / "holdout7" / "evaluation"
+    if args.measured_start_physics:
+        default_output /= "measured_start_physics"
+    output = (args.output or default_output).resolve()
+    run(base, source, output, args.compare_recovery_inputs, args.measured_start_physics)
 
 
 if __name__ == "__main__":
